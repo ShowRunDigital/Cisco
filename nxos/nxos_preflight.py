@@ -6,8 +6,8 @@ Inputs: devices_nxos.csv (header: hostname/ip/device/host/address, or one host p
 Output: timestamped folder of per-device logs and summary.csv
 
 Requires: pip install netmiko
-Use a read-only account and verify switch host keys before adding them to known_hosts.
-Use --known-hosts for a separate trusted host-key file.
+Use a read-only account on a trusted management network.
+This collector uses Netmiko defaults and does not verify SSH host keys.
 """
 import argparse
 import csv
@@ -86,8 +86,7 @@ def device_status(result, require_impact=False):
     return 'COLLECTED'
 
 
-def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout,
-           known_hosts=None):
+def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout):
     filename = output_dir / f'{safe_name(host)}.txt'
     result = new_result(host)
     started = time.monotonic()
@@ -96,10 +95,7 @@ def worker(host, username, password, secret, commands, output_dir, timeout, impa
         conn = ConnectHandler(device_type='cisco_nxos', host=host, username=username,
                               password=password, secret=secret or '', timeout=timeout,
                               conn_timeout=timeout, auth_timeout=timeout, banner_timeout=timeout,
-                              fast_cli=False, ssh_strict=True,
-                              system_host_keys=known_hosts is None,
-                              alt_host_keys=known_hosts is not None,
-                              alt_key_file=str(known_hosts) if known_hosts else '')
+                              fast_cli=False)
         result['connection'] = 'SUCCESS'
         with filename.open('w', encoding='utf-8') as log:
             log.write(f'DEVICE: {host}\nCOLLECTED: {datetime.now().isoformat(timespec="seconds")}\n')
@@ -159,15 +155,9 @@ def main():
     parser.add_argument('--workers', type=int, default=5)
     parser.add_argument('--timeout', type=int, default=60, help='Normal command timeout in seconds')
     parser.add_argument('--impact-timeout', type=int, default=600, help='Long-running impact check timeout')
-    parser.add_argument('--known-hosts', type=Path,
-                        help='Use this trusted host-key file instead of ~/.ssh/known_hosts')
     parser.add_argument('--require-impact', action='store_true',
                         help='Mark hosts without an impact report as REVIEW')
     args = parser.parse_args()
-    if args.known_hosts is not None:
-        args.known_hosts = args.known_hosts.expanduser()
-        if not args.known_hosts.is_file():
-            parser.error(f'Known-hosts file not found: {args.known_hosts}')
     hosts = load_hosts(Path(args.devices))
     commands = load_commands(Path(args.commands))
     username = input('NX-OS SSH username: ').strip()
@@ -182,7 +172,7 @@ def main():
     results = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {pool.submit(worker, host, username, password, secret, commands,
-                               output_dir, args.timeout, args.impact_timeout, args.known_hosts):host
+                               output_dir, args.timeout, args.impact_timeout):host
                    for host in hosts}
         for completed, future in enumerate(as_completed(futures), 1):
             try:

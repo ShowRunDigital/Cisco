@@ -20,24 +20,23 @@ IMPACT = 'show install all impact nxos bootflash:nxos.bin'
 
 
 class PreflightTests(unittest.TestCase):
-    def collect(self, directory, responses, commands, known_hosts=None):
+    def collect(self, directory, responses, commands):
         connection = Mock()
         connection.send_command.side_effect = responses
         with patch.object(preflight, 'ConnectHandler', return_value=connection) as connect:
             result = preflight.worker(
-                'switch1', 'user', 'unused', '', commands, directory, 60, 600,
-                known_hosts)
+                'switch1', 'user', 'unused', '', commands, directory, 60, 600)
         connection.disconnect.assert_called_once()
         return result, connect.call_args.kwargs
 
-    def test_disruptive_impact_needs_review_and_strict_ssh(self):
+    def test_disruptive_impact_needs_review_without_host_key_setup(self):
         with TemporaryDirectory() as tmp:
             result, ssh = self.collect(
                 Path(tmp), ['Upgrade is disruptive'], [IMPACT])
         self.assertEqual(result['impact'], 'REVIEW_OUTPUT')
         self.assertEqual(preflight.device_status(result), 'REVIEW')
-        self.assertTrue(ssh['ssh_strict'])
-        self.assertTrue(ssh['system_host_keys'])
+        self.assertFalse({'ssh_strict', 'system_host_keys', 'alt_host_keys', 'alt_key_file'} & ssh.keys())
+        self.assertEqual(ssh['password'], 'unused')
 
     def test_invalid_empty_or_timed_out_impact_is_failed(self):
         for response in ('% Invalid command', '', TimeoutError('timeout')):
@@ -48,14 +47,11 @@ class PreflightTests(unittest.TestCase):
 
     def test_version_without_impact_can_be_required_for_review(self):
         with TemporaryDirectory() as tmp:
-            known_hosts = Path(tmp) / 'switch_keys'
-            result, ssh = self.collect(Path(tmp), ['NXOS: version 10.3(6)'],
-                                       ['show  version'], known_hosts)
+            result, _ = self.collect(Path(tmp), ['NXOS: version 10.3(6)'],
+                                     ['show  version'])
         self.assertEqual(result['version'], '10.3(6)')
         self.assertEqual(preflight.device_status(result), 'COLLECTED')
         self.assertEqual(preflight.device_status(result, require_impact=True), 'REVIEW')
-        self.assertTrue(ssh['alt_host_keys'])
-        self.assertEqual(ssh['alt_key_file'], str(known_hosts))
 
     def test_unrecognized_version_needs_review(self):
         with TemporaryDirectory() as tmp:
