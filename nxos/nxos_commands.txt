@@ -1,0 +1,17 @@
+show version
+show module
+show system resources
+show environment
+show feature
+show boot
+show vpc brief
+show vpc consistency-parameters global
+show port-channel summary
+show interface status
+show ip interface brief
+show ip route summary
+show hsrp brief
+show ip ospf neighbors
+show cdp neighbors
+show lldp neighbors
+show logging last 100
