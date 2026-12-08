@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Read-only Nexus NX-OS preflight collector for IOS NX-OS upgrades.
+"""Read-only Nexus NX-OS preflight collector for NX-OS upgrades.
 
 Inputs: devices_nxos.csv (header: hostname/ip/device/host/address, or one host per line)
         nxos_commands.txt (one SHOW command per line; # comments permitted)
 Output: timestamped folder of per-device logs and summary.csv
 
 Requires: pip install netmiko
+Use a read-only account on a trusted management network.
+This collector uses Netmiko defaults and does not verify SSH host keys.
 """
 import argparse
 import csv
@@ -25,8 +27,6 @@ except ImportError:
 
 PRINT_LOCK = threading.Lock()
 BAD_CLI = re.compile(r"(?im)^\s*(?:%\s*(?:invalid|incomplete|ambiguous|error)|invalid command|syntax error|command not found)")
-FAIL_IMPACT = re.compile(r"(?i)\b(?:not supported|incompatible|cannot proceed|failed|failure|abort(?:ed)?|error)\b")
-WARN_IMPACT = re.compile(r"(?i)\b(?:disruptive|reload|epld|bios|warning|impact)\b")
 VERSION = re.compile(r"(?im)(?:NXOS:\s*version|NX-OS\s+version|system:\s+version)\s*([^\r\n]+)")
 
 def load_hosts(path):
@@ -57,23 +57,38 @@ def load_commands(path):
 def safe_name(name):
     return re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:100]
 
+def is_impact(cmd):
+    return cmd.lower().split()[:4] == ['show', 'install', 'all', 'impact']
+
+
 def classify(cmd, output):
-    if BAD_CLI.search(output):
+    if BAD_CLI.search(output) or (is_impact(cmd) and not output.strip()):
         return 'COMMAND_ERROR'
-    c = cmd.lower()
-    if c.startswith('show install all impact'):
-        if FAIL_IMPACT.search(output):
-            return 'REVIEW_IMPACT'
-        # This isn't a verified ISSU pass; an impact report needs human review.
+    if is_impact(cmd):
+        # A returned impact report is not an ISSU pass.
         return 'REVIEW_IMPACT'
-    if c == 'show version' and not VERSION.search(output):
+    if cmd.lower().split() == ['show', 'version'] and not VERSION.search(output):
         return 'REVIEW_VERSION'
     return 'OK'
 
+
+def new_result(host):
+    return {'device': host, 'connection': 'FAILED', 'status': 'FAILED', 'version': '',
+            'commands_ok': 0, 'command_errors': 0, 'needs_review': 0,
+            'impact': 'NOT_RUN', 'seconds': 0, 'error': ''}
+
+
+def device_status(result, require_impact=False):
+    if result['connection'] != 'SUCCESS' or result['command_errors'] or result['error']:
+        return 'FAILED'
+    if result['needs_review'] or (require_impact and result['impact'] == 'NOT_RUN'):
+        return 'REVIEW'
+    return 'COLLECTED'
+
+
 def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout):
     filename = output_dir / f'{safe_name(host)}.txt'
-    result = {'device':host, 'connection':'FAILED', 'version':'', 'commands_ok':0,
-              'command_errors':0, 'needs_review':0, 'impact':'NOT_RUN', 'seconds':0, 'error':''}
+    result = new_result(host)
     started = time.monotonic()
     conn = None
     try:
@@ -86,34 +101,43 @@ def worker(host, username, password, secret, commands, output_dir, timeout, impa
             log.write(f'DEVICE: {host}\nCOLLECTED: {datetime.now().isoformat(timespec="seconds")}\n')
             for index, cmd in enumerate(commands, start=1):
                 log.write(f'\n{"="*80}\n[{index}/{len(commands)}] {cmd}\n{"="*80}\n')
+                impact = is_impact(cmd)
                 try:
-                    cmd_timeout = impact_timeout if cmd.lower().startswith('show install all impact') else timeout
-                    output = conn.send_command(cmd, read_timeout=cmd_timeout, strip_prompt=True,
-                                               strip_command=True)
-                    log.write(output + '\n')
-                    status = classify(cmd, output)
-                    if cmd.lower() == 'show version':
-                        match = VERSION.search(output)
-                        if match:
-                            result['version'] = match.group(1).strip()
-                    if cmd.lower().startswith('show install all impact'):
-                        result['impact'] = 'REVIEW_OUTPUT'  # Never infer non-disruptive success.
-                    if status == 'COMMAND_ERROR':
-                        result['command_errors'] += 1
-                    elif status.startswith('REVIEW_'):
-                        result['needs_review'] += 1
-                    else:
-                        result['commands_ok'] += 1
-                    log.write(f'\n[COLLECTOR STATUS: {status}]\n')
+                    output = conn.send_command(
+                        cmd, read_timeout=impact_timeout if impact else timeout,
+                        strip_prompt=True, strip_command=True)
                 except Exception as e:
                     result['command_errors'] += 1
-                    if cmd.lower().startswith('show install all impact'):
+                    if impact:
                         result['impact'] = 'COMMAND_FAILED'
                     log.write(f'[COMMAND FAILED: {type(e).__name__}: {e}]\n')
+                    continue
+
+                log.write(output + '\n')
+                status = classify(cmd, output)
+                if cmd.lower().split() == ['show', 'version'] and status == 'OK':
+                    result['version'] = VERSION.search(output).group(1).strip()
+                if impact:
+                    if status == 'COMMAND_ERROR':
+                        result['impact'] = 'COMMAND_FAILED'
+                    elif result['impact'] != 'COMMAND_FAILED':
+                        result['impact'] = 'REVIEW_OUTPUT'
+                if status == 'COMMAND_ERROR':
+                    result['command_errors'] += 1
+                elif status.startswith('REVIEW_'):
+                    result['needs_review'] += 1
+                else:
+                    result['commands_ok'] += 1
+                log.write(f'\n[COLLECTOR STATUS: {status}]\n')
     except Exception as e:
         result['error'] = f'{type(e).__name__}: {e}'
-        with filename.open('w', encoding='utf-8') as log:
-            log.write(f'DEVICE: {host}\nCONNECTION FAILED: {result["error"]}\n')
+        phase = 'CONNECTION' if conn is None else 'COLLECTION'
+        try:
+            with filename.open('a', encoding='utf-8') as log:
+                log.write(f'\n{phase} FAILED for {host}: {result["error"]}\n')
+        except OSError:
+            # The CSV carries the failure if this device's log can't be written.
+            pass
     finally:
         if conn:
             try:
@@ -131,6 +155,8 @@ def main():
     parser.add_argument('--workers', type=int, default=5)
     parser.add_argument('--timeout', type=int, default=60, help='Normal command timeout in seconds')
     parser.add_argument('--impact-timeout', type=int, default=600, help='Long-running impact check timeout')
+    parser.add_argument('--require-impact', action='store_true',
+                        help='Mark hosts without an impact report as REVIEW')
     args = parser.parse_args()
     hosts = load_hosts(Path(args.devices))
     commands = load_commands(Path(args.commands))
@@ -140,23 +166,28 @@ def main():
     if not username or not password:
         sys.exit('Username and password are required.')
     output_dir = Path(args.output) / datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=False)
     print(f'\nStarting {len(hosts)} devices; {len(commands)} commands; {min(args.workers,len(hosts))} concurrent sessions')
     print(f'Output: {output_dir.resolve()}\n', flush=True)
     results = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {pool.submit(worker, host, username, password, secret, commands,
-                               output_dir, args.timeout, args.impact_timeout):host for host in hosts}
+                               output_dir, args.timeout, args.impact_timeout):host
+                   for host in hosts}
         for completed, future in enumerate(as_completed(futures), 1):
-            r = future.result()
+            try:
+                r = future.result()
+            except Exception as e:
+                r = new_result(futures[future])
+                r['error'] = f'Worker failed: {type(e).__name__}: {e}'
+            status = r['status'] = device_status(r, args.require_impact)
             results.append(r)
-            status = ('OK' if r['connection'] == 'SUCCESS' and not r['command_errors'] else 'REVIEW')
             with PRINT_LOCK:
                 print(f'[{completed}/{len(hosts)}] {r["device"]:<25} {status:<7} '
                       f'commands={r["commands_ok"]} errors={r["command_errors"]} '
                       f'review={r["needs_review"]} {r["seconds"]}s', flush=True)
     summary = output_dir / 'summary.csv'
-    columns = ['device','connection','version','commands_ok','command_errors',
+    columns = ['device','connection','status','version','commands_ok','command_errors',
                'needs_review','impact','seconds','error']
     with summary.open('w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=columns)
