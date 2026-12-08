@@ -4,6 +4,8 @@
 Inputs: devices_nxos.csv (header: hostname/ip/device/host/address, or one host per line)
         Add a management_ip column and use --use-ip to bypass hostname DNS.
         Example row under hostname,management_ip: nexus-core1.example.com,192.0.2.10
+        Optional fex column: yes/no per switch. no skips FEX-only commands.
+        Without a fex column, all commands run as before.
         nxos_commands.txt (one SHOW command per line; # comments permitted)
 Output: timestamped folder of per-device logs and summary.csv
 
@@ -88,6 +90,42 @@ def load_ip_targets(path):
         targets[label] = address
     return list(targets.items())
 
+def load_fex_settings(path, use_ip=False):
+    """Read optional FEX capability per inventory label."""
+    records = read_device_rows(path)
+    header = [cell.strip().lower() for cell in records[0]]
+    fex_idx = find_column(header, {'fex'})
+    if fex_idx is None:
+        return {}
+    host_idx = find_column(header, HOST_COLUMNS)
+    ip_idx = find_column(header, IP_COLUMNS)
+    if host_idx is None and ip_idx is None:
+        raise ValueError(f"fex column in {path} requires a hostname or IP column")
+    settings = {}
+    for index, row in enumerate(records[1:], start=1):
+        label = row[host_idx].strip() if host_idx is not None and host_idx < len(row) else ''
+        if not label and ip_idx is not None and ip_idx < len(row) and (use_ip or host_idx is None):
+            address = row[ip_idx].strip()
+            label = str(ip_address(address)) if use_ip else address
+        if not label:
+            raise ValueError(f"No device label for inventory entry #{index} in {path}")
+        value = row[fex_idx].strip().lower() if fex_idx < len(row) else ''
+        if value not in {'yes', 'no'}:
+            raise ValueError(f"Set fex to yes or no for {label} in {path}")
+        enabled = value == 'yes'
+        if label in settings and settings[label] != enabled:
+            raise ValueError(f"Conflicting fex values for {label} in {path}")
+        settings[label] = enabled
+    return settings
+
+
+def is_fex_command(cmd):
+    tokens = cmd.partition('|')[0].lower().split()
+    return (tokens[:2] == ['show', 'fex']
+            or (tokens[:2] == ['show', 'interface']
+                and any(token in {'fex-fabric', 'fex-intf'} for token in tokens[2:])))
+
+
 def load_commands(path):
     commands = []
     for line in path.read_text(encoding='utf-8-sig').splitlines():
@@ -135,7 +173,7 @@ def device_status(result, require_impact=False):
 
 
 def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout,
-           connect_address=None):
+           connect_address=None, fex_enabled=True):
     filename = output_dir / f'{safe_name(host)}.txt'
     result = new_result(host)
     started = time.monotonic()
@@ -148,8 +186,14 @@ def worker(host, username, password, secret, commands, output_dir, timeout, impa
         result['connection'] = 'SUCCESS'
         with filename.open('w', encoding='utf-8') as log:
             log.write(f'DEVICE: {host}\nCOLLECTED: {datetime.now().isoformat(timespec="seconds")}\n')
-            for index, cmd in enumerate(commands, start=1):
-                log.write(f'\n{"="*80}\n[{index}/{len(commands)}] {cmd}\n{"="*80}\n')
+            selected = []
+            for cmd in commands:
+                if not fex_enabled and is_fex_command(cmd):
+                    log.write(f'[SKIPPED: inventory fex=no] {cmd}\n')
+                else:
+                    selected.append(cmd)
+            for index, cmd in enumerate(selected, start=1):
+                log.write(f'\n{"="*80}\n[{index}/{len(selected)}] {cmd}\n{"="*80}\n')
                 impact = is_impact(cmd)
                 try:
                     output = conn.send_command(
@@ -212,6 +256,7 @@ def main():
     devices = Path(args.devices)
     try:
         targets = load_ip_targets(devices) if args.use_ip else [(host, None) for host in load_hosts(devices)]
+        fex_settings = load_fex_settings(devices, args.use_ip)
         if not targets:
             raise ValueError(f"No devices in {devices}")
     except (OSError, ValueError) as e:
@@ -229,7 +274,8 @@ def main():
     results = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {pool.submit(worker, host, username, password, secret, commands,
-                               output_dir, args.timeout, args.impact_timeout, address): host
+                               output_dir, args.timeout, args.impact_timeout, address,
+                               fex_settings.get(host, True)): host
                    for host, address in targets}
         for completed, future in enumerate(as_completed(futures), 1):
             try:
