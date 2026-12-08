@@ -1,7 +1,7 @@
 show version
 show interface counters errors
 show file bootflash:<target-image.bin> sha512sum
-show install all impact nxos bootflash>target-image.bin>
+show install all impact nxos bootflash:<target-image.bin>
 show module
 show system resources
 show environment
