@@ -98,6 +98,57 @@ class PreflightTests(unittest.TestCase):
         self.assertIn('FAILED', stdout.getvalue())
         self.assertIn('REVIEW', stdout.getvalue())
 
+    def test_ip_flag_bypasses_hostname_but_keeps_report_label(self):
+        for use_ip in (True, False):
+            with self.subTest(use_ip=use_ip), TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                inventory = out / 'devices.csv'
+                inventory.write_text('management_ip,hostname\n192.0.2.10,nexus1.example.com\n')
+                commands = out / 'commands.txt'
+                commands.write_text('show version\n')
+                args = ['nxos_preflight.py', '--devices', str(inventory), '--commands',
+                        str(commands), '--output', str(out / 'reports')]
+                if use_ip:
+                    args.append('--use-ip')
+                connection = Mock()
+                connection.send_command.return_value = 'NXOS: version 10.3(6)'
+                with patch.object(sys, 'argv', args), \
+                     patch.object(preflight, 'ConnectHandler', return_value=connection) as connect, \
+                     patch('builtins.input', return_value='user'), \
+                     patch.object(preflight, 'getpass', return_value='unused'), \
+                     redirect_stdout(io.StringIO()):
+                    preflight.main()
+                self.assertEqual(connect.call_args.kwargs['host'],
+                                 '192.0.2.10' if use_ip else 'nexus1.example.com')
+                summary = next((out / 'reports').glob('*/summary.csv'))
+                with summary.open(newline='') as file:
+                    self.assertEqual(next(csv.DictReader(file))['device'], 'nexus1.example.com')
+                self.assertTrue(summary.with_name('nexus1.example.com.txt').is_file())
+
+    def test_ip_flag_rejects_missing_or_invalid_ip_before_prompt(self):
+        for address in ('', 'nexus2.example.com', '192.0.2.999'):
+            with self.subTest(address=address), TemporaryDirectory() as tmp:
+                inventory = Path(tmp) / 'devices.csv'
+                inventory.write_text(f'hostname,management_ip\nnexus1,192.0.2.10\nnexus2,{address}\n')
+                args = ['nxos_preflight.py', '--devices', str(inventory), '--use-ip']
+                with patch.object(sys, 'argv', args), \
+                     patch('builtins.input') as prompt, \
+                     patch.object(preflight, 'ConnectHandler') as connect, \
+                     patch('sys.stderr', new_callable=io.StringIO) as err:
+                    with self.assertRaises(SystemExit) as result:
+                        preflight.main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn('valid management IP for nexus2', err.getvalue())
+                prompt.assert_not_called()
+                connect.assert_not_called()
+
+    def test_ip_only_inventory(self):
+        with TemporaryDirectory() as tmp:
+            inventory = Path(tmp) / 'devices.csv'
+            for contents in ('192.0.2.10\n', 'ip\n192.0.2.10\n'):
+                inventory.write_text(contents)
+                self.assertEqual(preflight.load_ip_targets(inventory), [('192.0.2.10', '192.0.2.10')])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -2,6 +2,8 @@
 """Read-only Nexus NX-OS preflight collector for NX-OS upgrades.
 
 Inputs: devices_nxos.csv (header: hostname/ip/device/host/address, or one host per line)
+        Add a management_ip column and use --use-ip to bypass hostname DNS.
+        Example row under hostname,management_ip: nexus-core1.example.com,192.0.2.10
         nxos_commands.txt (one SHOW command per line; # comments permitted)
 Output: timestamped folder of per-device logs and summary.csv
 
@@ -14,6 +16,7 @@ import csv
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from getpass import getpass
+from ipaddress import ip_address
 from pathlib import Path
 import re
 import sys
@@ -29,16 +32,61 @@ PRINT_LOCK = threading.Lock()
 BAD_CLI = re.compile(r"(?im)^\s*(?:%\s*(?:invalid|incomplete|ambiguous|error)|invalid command|syntax error|command not found)")
 VERSION = re.compile(r"(?im)(?:NXOS:\s*version|NX-OS\s+version|system:\s+version)\s*([^\r\n]+)")
 
-def load_hosts(path):
+HOST_COLUMNS = {'hostname', 'host', 'device'}
+IP_COLUMNS = {'management_ip', 'mgmt_ip', 'ip', 'ip_address', 'address'}
+
+
+def read_device_rows(path):
     with path.open(newline='', encoding='utf-8-sig') as f:
         records = [row for row in csv.reader(f) if row and any(x.strip() for x in row) and not row[0].lstrip().startswith('#')]
     if not records:
         raise ValueError(f"No devices in {path}")
+    return records
+
+
+def find_column(header, names):
+    return next((i for i, name in enumerate(header) if name in names), None)
+
+
+def load_hosts(path):
+    records = read_device_rows(path)
     first = [c.strip().lower() for c in records[0]]
-    acceptable = {'hostname', 'host', 'ip', 'ip_address', 'device', 'address', 'management_ip', 'mgmt_ip'}
-    idx = next((i for i, c in enumerate(first) if c in acceptable), None)
+    idx = find_column(first, HOST_COLUMNS)
+    if idx is None:
+        idx = find_column(first, IP_COLUMNS)
     raw = (r[idx].strip() for r in records[1:] if len(r) > idx) if idx is not None else (r[0].strip() for r in records)
     return list(dict.fromkeys(h for h in raw if h))
+
+
+def load_ip_targets(path):
+    """Return (report label, literal SSH address) pairs; never fall back to DNS."""
+    records = read_device_rows(path)
+    header = [cell.strip().lower() for cell in records[0]]
+    host_idx = find_column(header, HOST_COLUMNS)
+    ip_idx = find_column(header, IP_COLUMNS)
+    if ip_idx is None:
+        if all(len(row) == 1 for row in records) and host_idx is None:
+            # Headerless single-column IP lists also work.
+            ip_idx = 0
+        else:
+            raise ValueError(f"--use-ip requires a management_ip column in {path}")
+    else:
+        records = records[1:]
+    if not records:
+        raise ValueError(f"No devices in {path}")
+    targets = {}
+    for index, row in enumerate(records, start=1):
+        address = row[ip_idx].strip() if ip_idx < len(row) else ''
+        label = row[host_idx].strip() if host_idx is not None and host_idx < len(row) else ''
+        try:
+            address = str(ip_address(address))
+        except ValueError:
+            raise ValueError(f"--use-ip requires a valid management IP for {label or f'device #{index}'} in {path}") from None
+        label = label or address
+        if label in targets and targets[label] != address:
+            raise ValueError(f"Conflicting management IPs for {label} in {path}")
+        targets[label] = address
+    return list(targets.items())
 
 def load_commands(path):
     commands = []
@@ -86,13 +134,14 @@ def device_status(result, require_impact=False):
     return 'COLLECTED'
 
 
-def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout):
+def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout,
+           connect_address=None):
     filename = output_dir / f'{safe_name(host)}.txt'
     result = new_result(host)
     started = time.monotonic()
     conn = None
     try:
-        conn = ConnectHandler(device_type='cisco_nxos', host=host, username=username,
+        conn = ConnectHandler(device_type='cisco_nxos', host=connect_address or host, username=username,
                               password=password, secret=secret or '', timeout=timeout,
                               conn_timeout=timeout, auth_timeout=timeout, banner_timeout=timeout,
                               fast_cli=False)
@@ -150,6 +199,8 @@ def worker(host, username, password, secret, commands, output_dir, timeout, impa
 def main():
     parser = argparse.ArgumentParser(description='Read-only parallel Cisco Nexus preflight collector')
     parser.add_argument('--devices', default='devices_nxos.csv')
+    parser.add_argument('--use-ip', action='store_true',
+                        help='Connect to the literal management IP in the inventory instead of the hostname')
     parser.add_argument('--commands', default='nxos_commands.txt')
     parser.add_argument('--output', default='nxos_reports')
     parser.add_argument('--workers', type=int, default=5)
@@ -158,7 +209,13 @@ def main():
     parser.add_argument('--require-impact', action='store_true',
                         help='Mark hosts without an impact report as REVIEW')
     args = parser.parse_args()
-    hosts = load_hosts(Path(args.devices))
+    devices = Path(args.devices)
+    try:
+        targets = load_ip_targets(devices) if args.use_ip else [(host, None) for host in load_hosts(devices)]
+        if not targets:
+            raise ValueError(f"No devices in {devices}")
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
     commands = load_commands(Path(args.commands))
     username = input('NX-OS SSH username: ').strip()
     password = getpass('NX-OS SSH password: ')
@@ -167,13 +224,13 @@ def main():
         sys.exit('Username and password are required.')
     output_dir = Path(args.output) / datetime.now().strftime('%Y%m%d_%H%M%S')
     output_dir.mkdir(parents=True, exist_ok=False)
-    print(f'\nStarting {len(hosts)} devices; {len(commands)} commands; {min(args.workers,len(hosts))} concurrent sessions')
+    print(f'\nStarting {len(targets)} devices; {len(commands)} commands; {min(args.workers,len(targets))} concurrent sessions')
     print(f'Output: {output_dir.resolve()}\n', flush=True)
     results = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {pool.submit(worker, host, username, password, secret, commands,
-                               output_dir, args.timeout, args.impact_timeout):host
-                   for host in hosts}
+                               output_dir, args.timeout, args.impact_timeout, address): host
+                   for host, address in targets}
         for completed, future in enumerate(as_completed(futures), 1):
             try:
                 r = future.result()
@@ -183,7 +240,7 @@ def main():
             status = r['status'] = device_status(r, args.require_impact)
             results.append(r)
             with PRINT_LOCK:
-                print(f'[{completed}/{len(hosts)}] {r["device"]:<25} {status:<7} '
+                print(f'[{completed}/{len(targets)}] {r["device"]:<25} {status:<7} '
                       f'commands={r["commands_ok"]} errors={r["command_errors"]} '
                       f'review={r["needs_review"]} {r["seconds"]}s', flush=True)
     summary = output_dir / 'summary.csv'
