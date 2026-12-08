@@ -18,3 +18,4 @@ show ip ospf neighbors
 show cdp neighbors
 show lldp neighbors
 show logging last 100
+show running-config
