@@ -17,5 +17,8 @@ show hsrp brief
 show ip ospf neighbors
 show cdp neighbors
 show lldp neighbors
+show fex
+show interface transceiver
+show interface fex-fabric
 show logging last 100
 show running-config
