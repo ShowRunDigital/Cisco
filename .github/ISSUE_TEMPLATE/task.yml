@@ -1,0 +1,56 @@
+name: Task
+description: A unit of work for the Warchief to brief. No work starts without one of these.
+title: "[task] "
+labels: ["task"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every piece of work, human or agent, has an issue before it starts. The brief's `issue:` line points here.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome and who uses it
+      description: What should exist or be true when this is done, and who relies on it.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria with observable examples
+      description: "Input and expected output, or a command and what it must print. Example: `tool --dry-run /tmp/x` prints 2 actions and changes nothing."
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Language and runtime
+      options:
+        - Python 3.11 or later
+        - PowerShell, both Windows PowerShell 5.1 and PowerShell 7
+        - PowerShell 7 only
+        - Other (say which in the outcome)
+    validations:
+      required: true
+  - type: dropdown
+    id: live
+    attributes:
+      label: Does this need a run against a live system?
+      description: A live run is the Launch step and needs the human's own approval of the exact target and rollback.
+      options:
+        - "No: tests, dry-run and fixtures only"
+        - "Yes: needs approval before Launch"
+    validations:
+      required: true
+  - type: input
+    id: packs
+    attributes:
+      label: Packs to load
+      description: For example python-scripting, powershell-scripting. Leave blank if none.
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: Data check
+      options:
+        - label: This issue contains no secrets, real hostnames, usernames or customer names (use placeholders).
+          required: true

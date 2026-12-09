@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "tiers": {
+    "standard": {
+      "claude": "claude-sonnet-5-5",
+      "openai": "TODO-set-an-exact-openai-model-id"
+    },
+    "cheap": {
+      "claude": "claude-haiku-5-5",
+      "openai": "TODO-set-an-exact-openai-model-id"
+    }
+  }
+}

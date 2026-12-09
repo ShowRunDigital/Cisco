@@ -1,0 +1,56 @@
+# Installed by the GOBLIN installer (install.py --harden). Two checks every pull request must pass, and one gate job
+# to require in branch protection. Add your own test jobs to this file or a new one, and list them in `needs`.
+name: Goblin gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: goblin-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Scan the full history with the pinned gitleaks
+        run: python .goblin/bin/secret_scan.py --history --strict
+
+  pr-links:
+    name: pull request links an issue
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the pull request body
+        run: python3 .goblin/bin/check_pr_links.py
+
+  goblin-gate:
+    name: Goblin gate
+    if: always()
+    needs: [secrets, pr-links]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every required job passed
+        env:
+          SECRETS: ${{ needs.secrets.result }}
+          LINKS: ${{ needs.pr-links.result }}
+        run: |
+          echo "secrets=$SECRETS pr-links=$LINKS"
+          [ "$SECRETS" = success ] && { [ "$LINKS" = success ] || [ "$LINKS" = skipped ]; }
