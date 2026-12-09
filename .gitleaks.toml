@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "GOBLIN manifest: sha256 of secret_scan.py, not a secret"
+condition = "AND"
+paths = ['''^\.goblin/install\.json$''']
+regexTarget = "line"
+regexes = ['''"\.goblin/bin/secret_scan\.py": "[0-9a-f]{64}"''']

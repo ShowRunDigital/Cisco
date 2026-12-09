@@ -1,0 +1,24 @@
+{
+  "release": "0.1.0",
+  "files": {
+    ".claude/agents/builder.md": "cdfa5c27e46df91af60ac6ef9b1f9630a0481aca10aff27da0aa37262a5a4d62",
+    ".claude/agents/gatherer.md": "75359bc869c4ab76044a078f850464fb8366af7a906f12054b703d48b93a8dc5",
+    ".claude/agents/inspector.md": "ffefa782f93e61b1af9e9144f7e57c815a2c6ef7c59002ed4bad0c526b3ea4a4",
+    ".claude/skills/pack-powershell-scripting/SKILL.md": "d6e362ee77f47137f45fd9e55a9202c4fe5f5cf1a72161b7b2598a326f3629b6",
+    ".claude/skills/pack-python-scripting/SKILL.md": "2bbb156ab10f395c11d7cb32dfb7691b20931488574939b98e23a0834c15cf10",
+    ".githooks/pre-commit": "4f18c5c417d41effdca19f69b5f962d9d58661204990b86c9896129828a2b345",
+    ".github/ISSUE_TEMPLATE/bug.yml": "97e8d662c7fc70dc46c55e4fbad914331e12df417de8d44a949ad02f1a4d5776",
+    ".github/ISSUE_TEMPLATE/config.yml": "1f103c6a9dd07cd13a9a6f17ace6b813f47747eb9cb7e00488cb2073caaf91bb",
+    ".github/ISSUE_TEMPLATE/task.yml": "84a9149536dfe63f2c53fd051a0f92da3a1f27149f7507c4c0bb6cc25873c5dd",
+    ".github/pull_request_template.md": "50dccbbfb86b148765372bc14e24bac00a1bd7efd0ad49011712d1d44380429e",
+    ".github/workflows/goblin-gate.yml": "8a84d1a491159620ec6119e73db0c4a8bcedf96a1a8b6ca586b67c07b79a7413",
+    ".goblin/bin/check_pr_links.py": "a018f7af6b0b778834aa8d7200e5031c0b014a1fe32dd0166a8a5c2a2c429f14",
+    ".goblin/bin/goblin_guard.py": "cd03b4192d1425d0af2d5f3183f5024f2f292140d70915d3d2c124827eaf6aad",
+    ".goblin/bin/secret_scan.py": "141ad2a0de4abf23d3f7e87af08640a0a8cb334dd61469ee97703ac85191a270",
+    ".goblin/models.json": "816d010b250dabf7ce245b8c8f3be2b42527dd69d6a970a16eb33f8df89f4294"
+  },
+  "blocks": {
+    ".gitignore": "17f18136c8b291273eaf5b1c5ea4cd3be2ca906198cb1c897bc93065068200b4",
+    "CLAUDE.md": "eed8b8087af2c66f37526f3a93e376179f986ec440b11ab8b2e0ef2268aa598e"
+  }
+}

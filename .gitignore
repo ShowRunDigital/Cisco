@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# goblin-gitignore:begin release 0.1.0 sha256:17f18136c8b291273eaf5b1c5ea4cd3be2ca906198cb1c897bc93065068200b4
+# Secrets and key material
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+id_rsa*
+id_ed25519*
+credentials.json
+.goblin-state/
+.claude/settings.json.bak-*
+# goblin-gitignore:end

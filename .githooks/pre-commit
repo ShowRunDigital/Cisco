@@ -1,0 +1,6 @@
+#!/bin/sh
+# Secret scan of the staged changes. Enable once per checkout: git config core.hooksPath .githooks
+# Installed by the GOBLIN installer (install.py --harden). The logic lives in .goblin/bin/secret_scan.py.
+root=$(git rev-parse --show-toplevel) || exit 1
+if command -v python3 >/dev/null 2>&1; then py=python3; else py=python; fi
+exec "$py" "$root/.goblin/bin/secret_scan.py" --staged
