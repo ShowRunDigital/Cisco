@@ -578,6 +578,7 @@ class PlatformState(CompareCase):
             ("no state header", "\n".join(lines[:4])),
             ("another switch", complete.replace("*1 ", "*2 ")),
             ("extra line", complete + "\n--More--"),
+            ("other columns", complete.replace("Priority      State", "State")),
         ):
             with self.subTest(label):
                 after = healthy()
