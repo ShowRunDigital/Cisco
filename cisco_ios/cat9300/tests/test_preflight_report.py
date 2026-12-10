@@ -6,14 +6,18 @@
 # Fixture sources are listed in fixtures/NOTICE.
 # ============================================================
 
+import contextlib
 import csv
+import io
 import os
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 SOURCE = TESTS.parent
@@ -88,19 +92,23 @@ class ReportCase(unittest.TestCase):
         path.write_text(collection(outputs or healthy_outputs()), encoding="utf-8")
         return path
 
-    def report(self):
-        done = subprocess.run(
+    def run_report(self):
+        return subprocess.run(
             [sys.executable, str(self.base / "preflight_report.py")],
             capture_output=True,
             check=False,
             text=True,
             timeout=60,
         )
+
+    def report(self):
+        done = self.run_report()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.stdout = done.stdout
         path = self.base / "outputs" / "preflight_summary.csv"
         with path.open(newline="", encoding="utf-8-sig") as f:
-            return {row["Hostname"]: row for row in csv.DictReader(f)}
+            self.rows = list(csv.DictReader(f))
+        return {row["Hostname"]: row for row in self.rows}
 
     def row_for(self, **replaced):
         """Report one host, replacing some of the healthy outputs."""
@@ -183,6 +191,53 @@ class RunFolderTests(ReportCase):
         self.assertReview(self.report()["SW-9"], "Not listed in devices.csv")
 
 
+class SharedFileTests(ReportCase):
+    def test_hostname_listed_twice_never_passes(self):
+        self.inventory("SW-1", "SW-1", "SW-2")
+        self.collect("SW-1")
+        self.collect("SW-2")
+        self.report()
+        self.assertEqual(
+            [(row["Hostname"], row["Basic Status"]) for row in self.rows],
+            [("SW-1", "REVIEW"), ("SW-1", "REVIEW"), ("SW-2", "ON TARGET")],
+        )
+        for row in self.rows[:2]:
+            self.assertIn("share one output file", row["Findings"])
+
+    def test_hostnames_differing_only_in_case_never_pass(self):
+        self.inventory("SW-1", "sw-1")
+        self.collect("SW-1")
+        rows = self.report()
+        self.assertEqual(rows["SW-1"]["Basic Status"], "REVIEW", rows)
+        self.assertEqual(rows["sw-1"]["Basic Status"], "NOT COLLECTED", rows)
+        for row in rows.values():
+            self.assertIn("share one output file: SW-1, sw-1", row["Findings"])
+
+
+class StaleReportTests(ReportCase):
+    def passing_report(self):
+        self.assertEqual(self.row_for()["Basic Status"], "ON TARGET")
+        return self.base / "outputs" / "preflight_summary.csv"
+
+    def test_crash_while_reading_removes_the_old_report(self):
+        summary = self.passing_report()
+        (self.base / "devices.csv").write_bytes(b"hostname\n\xff\n")
+        done = self.run_report()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("UnicodeDecodeError", done.stderr)
+        self.assertFalse(summary.exists())
+
+    def test_crash_while_writing_leaves_no_report(self):
+        summary = self.passing_report()
+        with (
+            mock.patch("csv.DictWriter.writerows", side_effect=OSError("disk full")),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(OSError, "disk full"),
+        ):
+            runpy.run_path(str(self.base / "preflight_report.py"))
+        self.assertEqual([p.name for p in summary.parent.iterdir()], [NEW_RUN])
+
+
 class StackTests(ReportCase):
     def test_every_documented_state_but_ready_is_review(self):
         healthy = fixture("show_switch_healthy.txt").rstrip()
@@ -202,6 +257,17 @@ class StackTests(ReportCase):
             "\n 3       Unknown  0000.5e00.5312     1      V02     Waiting\n"
         )
         self.assertReview(self.row_for(show_switch=switch), "not Ready")
+
+    def test_show_switch_without_member_rows_is_review(self):
+        healthy = fixture("show_switch_healthy.txt")
+        header = healthy[: healthy.index("*1")]
+        self.assertReview(self.row_for(show_switch=header), "Stack state unknown")
+
+    def test_unreadable_member_row_is_review(self):
+        healthy = fixture("show_switch_healthy.txt")
+        switch = healthy.replace("0000.5e00.5305", "0000.5e00")
+        self.assertNotEqual(switch, healthy)
+        self.assertReview(self.row_for(show_switch=switch), "not Ready: 2 (unreadable)")
 
     def test_captured_and_synthetic_bad_stacks_are_review(self):
         for name in (
@@ -267,6 +333,9 @@ class CommandErrorTests(ReportCase):
             '% Ambiguous command:  "show in"',
             "% Authorization failed.",
             "Command authorization failed.",
+            "%Authorization failed.",
+            "%Command rejected: not allowed on this interface",
+            "%% Non-recognized command",
         ):
             with self.subTest(text=text):
                 self.assertReview(
@@ -274,11 +343,36 @@ class CommandErrorTests(ReportCase):
                 )
 
     def test_syslog_message_is_not_a_cli_error(self):
+        for message in (
+            "%SYS-5-CONFIG_I: Configured from console by console",
+            "%AUTHMGR-5-START: Starting 'dot1x' for client",
+            "%AUTHORIZATION-3-FAILED: synthetic facility",
+            "%ERROR-3-SYNTHETIC: synthetic facility",
+            "*Dec 10 08:00:00.000: %SYS-5-RESTART: System restarted",
+        ):
+            with self.subTest(message=message):
+                boot = fixture("show_boot_c9300.txt") + f"\n{message}\n"
+                row = self.row_for(show_boot=boot)
+                self.assertEqual(row["Basic Status"], "ON TARGET", row)
+
+    def test_command_line_in_output_does_not_end_the_section(self):
         boot = fixture("show_boot_c9300.txt") + (
-            "\n%SYS-5-CONFIG_I: Configured from console by console\n"
+            "\nCommand: synthetic detail line\n% Invalid input detected\n"
         )
-        row = self.row_for(show_boot=boot)
-        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertReview(self.row_for(show_boot=boot), "CLI error in 'show boot'")
+
+    def test_empty_output_from_any_command_is_review(self):
+        for command in healthy_outputs():
+            for empty in ("", "  \n\n"):
+                with self.subTest(command=command, empty=empty):
+                    # An empty value would fall back to the healthy output.
+                    outputs = healthy_outputs()
+                    outputs[command] = empty
+                    self.inventory("SW-1")
+                    self.collect("SW-1", outputs)
+                    self.assertReview(
+                        self.report()["SW-1"], f"No output from '{command}'"
+                    )
 
     def test_missing_command_is_review(self):
         for command in healthy_outputs():

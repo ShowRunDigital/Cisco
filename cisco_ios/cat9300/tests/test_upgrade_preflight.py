@@ -6,6 +6,7 @@
 # ============================================================
 
 import contextlib
+import datetime
 import io
 import runpy
 import shutil
@@ -35,13 +36,13 @@ class FakeConnection:
         return False
 
     def send_command(self, command, **kwargs):
-        if self.host == BAD_IP and command == "show switch":
+        if self.fail_on and self.host == BAD_IP and command == "show switch":
             raise self.fail_on("read timed out")
         return f"output of {command}"
 
 
 class CollectorTests(unittest.TestCase):
-    def run_collector(self, fail_on=OSError):
+    def setup_folder(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
@@ -53,7 +54,9 @@ class CollectorTests(unittest.TestCase):
             f"SW-BAD,{BAD_IP},cisco_ios\n",
             encoding="utf-8",
         )
+        return base
 
+    def collect(self, base, fail_on=OSError):
         netmiko = types.ModuleType("netmiko")
         netmiko.ConnectHandler = lambda **kw: FakeConnection(fail_on, **kw)
         self.stdout = io.StringIO()
@@ -68,6 +71,9 @@ class CollectorTests(unittest.TestCase):
             except KeyboardInterrupt:
                 pass
 
+    def run_collector(self, fail_on=OSError):
+        base = self.setup_folder()
+        self.collect(base, fail_on)
         (run,) = (base / "outputs").iterdir()
         return run
 
@@ -79,6 +85,38 @@ class CollectorTests(unittest.TestCase):
     def test_interrupted_device_leaves_no_file(self):
         run = self.run_collector(fail_on=KeyboardInterrupt)
         self.assertEqual([p.name for p in run.iterdir()], ["SW-GOOD.txt"])
+
+    def test_runs_in_the_same_second_do_not_share_a_folder(self):
+        clock = [datetime.datetime(2026, 12, 1, 8, 0, 0)]
+
+        class FrozenClock(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock[0]
+
+        def sleep(seconds):
+            clock[0] += datetime.timedelta(seconds=seconds)
+
+        base = self.setup_folder()
+        with (
+            mock.patch("datetime.datetime", FrozenClock),
+            mock.patch("time.sleep", sleep),
+        ):
+            # No device fails in the first run; SW-BAD does in the second.
+            self.collect(base, fail_on=None)
+            first = sorted((base / "outputs").iterdir())
+            self.collect(base)
+
+        runs = sorted((base / "outputs").iterdir())
+        self.assertEqual(
+            [run.name for run in runs], ["20261201_080000", "20261201_080001"]
+        )
+        self.assertEqual(first, runs[:1])
+        self.assertEqual(
+            sorted(p.name for p in runs[0].iterdir()),
+            ["SW-BAD.txt", "SW-GOOD.txt"],
+        )
+        self.assertEqual([p.name for p in runs[1].iterdir()], ["SW-GOOD.txt"])
 
     def test_successful_device_has_every_command(self):
         run = self.run_collector()

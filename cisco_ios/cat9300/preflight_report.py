@@ -5,6 +5,7 @@
 # ==================================================
 
 import csv
+import os
 import re
 from pathlib import Path
 
@@ -14,11 +15,22 @@ REPORT = OUTPUT / "preflight_summary.csv"
 
 TARGET_VERSION = "17.15.6"
 
+# Remove the last report first. If this run fails, no old
+# result is left behind to be read as current.
+REPORT.unlink(missing_ok=True)
+
 # Text the CLI prints when it rejects a command.
+# A hyphen after the first word is a syslog message
+# (%FACILITY-SEVERITY-NAME), which is not an error here.
 CLI_ERROR = re.compile(
-    r"(?im)^\s*(?:%(?:\s+\S|(?:Invalid|Incomplete|Ambiguous|"
-    r"Unknown|Error)\b)|Command authorization failed)"
+    r"(?im)^\s*(?:%%?(?:\s+\S|(?:Invalid|Incomplete|Ambiguous|"
+    r"Unknown|Error|Authorization|Command\s+rejected|"
+    r"Non-recognized)(?![\w-]))|Command authorization failed)"
 )
+
+# The heading the collector writes above each command.
+HEADING = r"^={60}\nCOMMAND:[ \t]*"
+HEADING_END = r"[ \t]*\n={60}$"
 
 # ---- Find the latest collection run
 
@@ -72,9 +84,9 @@ if commands_file.is_file():
 # Returns None when the command is not in the file.
 def get_command(text, command):
     pattern = (
-        r"(?im)^COMMAND:\s*" +
+        r"(?im)" + HEADING +
         re.escape(command) +
-        r"\s*$"
+        HEADING_END
     )
 
     match = re.search(pattern, text)
@@ -84,9 +96,10 @@ def get_command(text, command):
 
     remainder = text[match.end():]
 
-    # Stop at the next command heading.
+    # Stop at the next command heading. A line of output
+    # that starts with "Command:" is not a heading.
     next_command = re.search(
-        r"(?im)^COMMAND:\s*",
+        r"(?im)" + HEADING + r".*" + HEADING_END,
         remainder
     )
 
@@ -226,6 +239,8 @@ def analyze(file):
 
         if result is None:
             issues.append(f"Command missing: '{command}'")
+        elif not result.strip():
+            issues.append(f"No output from '{command}'")
         elif CLI_ERROR.search(result):
             issues.append(f"CLI error in '{command}'")
 
@@ -275,10 +290,17 @@ def analyze(file):
 
 # ---- Build one row for each switch
 
-# Every switch in devices.csv is listed, followed by any
+# Every row in devices.csv is listed, followed by any
 # collected file that devices.csv does not name.
-hostnames = list(dict.fromkeys(inventory or []))
+hostnames = list(inventory or [])
 hostnames += sorted(set(collected) - set(hostnames))
+
+# Rows whose names differ at most in case write the same
+# file, so that file cannot vouch for any of them.
+same_file = {}
+
+for name in inventory or []:
+    same_file.setdefault(name.casefold(), []).append(name)
 
 rows = []
 
@@ -305,6 +327,17 @@ for hostname in hostnames:
             if run else "No collection run found"
         ]
 
+    sharing = same_file.get(hostname.casefold(), [])
+
+    if hostname in (inventory or []) and len(sharing) > 1:
+        issues.append(
+            "devices.csv rows share one output file: " +
+            ", ".join(sharing)
+        )
+
+        if file:
+            status = "REVIEW"
+
     rows.append({
         "Hostname": hostname,
         "IOS-XE Version": version,
@@ -319,26 +352,36 @@ for hostname in hostnames:
 
 OUTPUT.mkdir(parents=True, exist_ok=True)
 
-with REPORT.open(
-    "w", newline="", encoding="utf-8-sig"
-) as f:
+# Write to a temporary name first, so a failed write never
+# leaves part of a report behind.
+partial = REPORT.with_suffix(".partial")
 
-    fields = [
-        "Hostname",
-        "IOS-XE Version",
-        "Stack Members",
-        "Boot Mode",
-        "Basic Status",
-        "Findings",
-        "Source File"
-    ]
+try:
+    with partial.open(
+        "w", newline="", encoding="utf-8-sig"
+    ) as f:
 
-    writer = csv.DictWriter(
-        f, fieldnames=fields
-    )
+        fields = [
+            "Hostname",
+            "IOS-XE Version",
+            "Stack Members",
+            "Boot Mode",
+            "Basic Status",
+            "Findings",
+            "Source File"
+        ]
 
-    writer.writeheader()
-    writer.writerows(rows)
+        writer = csv.DictWriter(
+            f, fieldnames=fields
+        )
+
+        writer.writeheader()
+        writer.writerows(rows)
+
+    os.replace(partial, REPORT)
+
+finally:
+    partial.unlink(missing_ok=True)
 
 # ---- Display a quick summary
 

@@ -31,6 +31,9 @@ import getpass
 # Renames a finished output file into place.
 import os
 
+# Waits for a new timestamp when a run folder is taken.
+import time
+
 # Provides tools for working with Windows file paths.
 from pathlib import Path
 
@@ -48,18 +51,29 @@ from netmiko import ConnectHandler
 # Example: C:\NetworkAutomation
 BASE = Path(__file__).resolve().parent
 
-# Generate a timestamp for this execution.
-# Example: 20261118_083000
-timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-# Create a unique directory for this collection run.
-# Example: C:\NetworkAutomation\outputs\20261118_083000
-OUTPUT = BASE / "outputs" / timestamp
-
-# Create the output directory if it doesn't already exist.
-# parents=True creates any missing parent folders.
+# Create the outputs directory that holds every run.
 # exist_ok=True prevents errors if the folder exists.
-OUTPUT.mkdir(parents=True, exist_ok=True)
+(BASE / "outputs").mkdir(parents=True, exist_ok=True)
+
+# Create a new directory for this collection run.
+# Example: C:\NetworkAutomation\outputs\20261118_083000
+#
+# A run folder is never shared. Otherwise a device that fails
+# now would keep the file an earlier run saved for it.
+while True:
+
+    # Generate a timestamp for this execution.
+    # Example: 20261118_083000
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    OUTPUT = BASE / "outputs" / timestamp
+
+    try:
+        OUTPUT.mkdir()
+        break
+
+    # Another run took this second, so wait for the next one.
+    except FileExistsError:
+        time.sleep(1)
 
 # ------------------------------------------------------------
 # SECTION 3: LOAD THE SWITCH INVENTORY
