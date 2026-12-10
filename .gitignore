@@ -222,6 +222,16 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Script run output (holds live device data)
+nxos_reports/
+cisco_ios/cat9300/outputs/
+
+# Real inventory files
+devices.csv
+
+# macOS
+.DS_Store
+
 # goblin-gitignore:begin release 0.1.0 sha256:17f18136c8b291273eaf5b1c5ea4cd3be2ca906198cb1c897bc93065068200b4
 # Secrets and key material
 .env
