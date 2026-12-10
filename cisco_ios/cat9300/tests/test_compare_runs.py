@@ -84,7 +84,10 @@ class CompareCase(unittest.TestCase):
         self.list_devices(SWITCH)
 
     def list_devices(self, *names):
-        rows = "".join(f"{name},192.0.2.10,cisco_ios\n" for name in names)
+        rows = "".join(
+            f"{name},192.0.2.{number},cisco_ios\n"
+            for number, name in enumerate(names, 10)
+        )
         self.devices.write_text("hostname,ip,device_type\n" + rows, encoding="utf-8")
 
     def save(self, folder, sections, name=SWITCH):
@@ -810,6 +813,218 @@ class OtherRules(CompareCase):
         code, out, _ = self.run_main()
         self.assertEqual(code, 0, out)
         self.assertIn("nothing worse only in what was checked", out)
+
+
+OTHER = "SW-EXAMPLE-02"
+HEADER = "hostname,ip,device_type\n"
+FIRST = f"{SWITCH},192.0.2.10,cisco_ios\n"
+
+
+class InventoryRules(CompareCase):
+    """Both switches are collected and healthy, so only devices.csv
+    can keep a run from exit 0."""
+
+    def setUp(self):
+        super().setUp()
+        for name in (SWITCH, OTHER):
+            self.save(self.before, previous(), name)
+            self.save(self.after, healthy(), name)
+
+    def inventory(self, text):
+        self.devices.write_text(text, encoding="utf-8", newline="")
+
+    def only_first(self):
+        for folder in (self.before, self.after):
+            (folder / f"{OTHER}.txt").unlink()
+
+    def assert_rejected(self, text, message):
+        self.inventory(text)
+        (self.after / REPORT).write_text("old", encoding="utf-8")
+        state = snapshot(self.root)
+        code, _, err = self.run_main("--dry-run")
+        self.assertEqual(code, 1)
+        self.assertIn(message, err)
+        self.assertEqual(snapshot(self.root), state)
+        code, _, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn(message, err)
+        self.assertFalse((self.after / REPORT).exists())
+
+    def findings(self, text):
+        self.inventory(text)
+        code, out, err = self.run_main()
+        self.assertEqual(err, "")
+        self.assertEqual(code, 1, out)
+        return {name: row["Findings"] for name, row in self.rows().items()}
+
+    def test_valid_inventory(self):
+        text = (
+            "\ufeffhostname,ip,device_type,site\r\n"
+            f'{SWITCH},192.0.2.10,cisco_ios,"Floor 1, rack 2"\r\n'
+            f"{OTHER},192.0.2.11,cisco_xe,\r\n"
+            "\r\n"
+        )
+        self.inventory(text)
+        code, out, err = self.run_main()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(list(self.rows()), [SWITCH, OTHER])
+        self.assertEqual({row["Findings"] for row in self.rows().values()}, {""})
+
+    def test_blank_hostname_row(self):
+        self.only_first()
+        for name in ("", "   "):
+            with self.subTest(name=name):
+                found = self.findings(HEADER + FIRST + f"{name},192.0.2.20,x\n")
+                self.assertEqual(list(found), [SWITCH, "(blank hostname, line 3)"])
+                self.assertEqual(found[SWITCH], "")
+                self.assertEqual(
+                    found["(blank hostname, line 3)"],
+                    "Blank hostname in devices.csv line 3",
+                )
+                self.assertEqual(
+                    self.rows()["(blank hostname, line 3)"]["Result"], "REVIEW"
+                )
+
+    def test_quote_never_closed_on_the_last_line(self):
+        self.only_first()
+        self.assert_rejected(
+            HEADER + f'{SWITCH},192.0.2.10,"cisco_ios', "cannot read devices.csv"
+        )
+
+    def test_quote_that_hides_later_rows(self):
+        self.only_first()
+        for end in ("\n", "\r"):
+            with self.subTest(end=end):
+                self.assert_rejected(
+                    HEADER
+                    + f'{SWITCH},192.0.2.10,"cisco_ios{end}'
+                    + f'{OTHER},192.0.2.11,cisco_ios"{end}',
+                    "a value spans lines",
+                )
+
+    def test_surplus_value_that_spans_lines(self):
+        self.only_first()
+        self.assert_rejected(
+            HEADER + f'{SWITCH},192.0.2.10,cisco_ios,"a\nb"\n', "a value spans lines"
+        )
+
+    def test_line_break_under_a_repeated_column_name(self):
+        # A dict keeps only the last value of a repeated name.
+        self.only_first()
+        hidden = f'"a\n{OTHER},192.0.2.11,x"'
+        for header, row in (
+            ("hostname,ip,notes,notes\n", f"{SWITCH},192.0.2.10,{hidden},b\n"),
+            ("hostname,ip,device_type,,\n", f"{SWITCH},192.0.2.10,x,{hidden},\n"),
+            ("hostname,ip,hostname\n", f"{hidden},192.0.2.10,{SWITCH}\n"),
+        ):
+            with self.subTest(header=header):
+                self.assert_rejected(header + row, "a value spans lines")
+
+    def test_line_break_in_free_text_says_why_it_is_refused(self):
+        self.only_first()
+        self.assert_rejected(
+            "hostname,ip,device_type,notes\n"
+            f'{SWITCH},192.0.2.10,cisco_ios,"Floor 1\nrack 2"\n',
+            "line 3: a value spans lines. This is refused in every column, free "
+            "text too, although the collector accepts it, because it can hide "
+            "rows. Put the value on one line.",
+        )
+
+    def test_line_break_in_a_column_name(self):
+        self.only_first()
+        for end in ("\n", "\r"):
+            with self.subTest(end=end):
+                self.assert_rejected(
+                    f'hostname,ip,"device_type{end}{OTHER},192.0.2.11,x"{end}' + FIRST,
+                    "a column name spans lines",
+                )
+
+    def test_more_fields_than_columns(self):
+        self.only_first()
+        for extra in (",extra", ","):
+            with self.subTest(extra=extra):
+                self.assert_rejected(
+                    HEADER + FIRST.rstrip("\n") + extra + "\n",
+                    "more fields than the header has columns",
+                )
+
+    def test_column_needed_for_the_rules_is_missing(self):
+        for header in ("hostname, ip,device_type\n", "name,ip,device_type\n"):
+            with self.subTest(header=header):
+                self.assert_rejected(
+                    header + FIRST + f"{OTHER},192.0.2.10,cisco_ios\n",
+                    "missing column",
+                )
+
+    def test_duplicate_hostname(self):
+        self.only_first()
+        found = self.findings(HEADER + FIRST + f"{SWITCH},192.0.2.11,cisco_ios\n")
+        self.assertIn("share one output file", found[SWITCH])
+
+    def test_hostname_repeated_with_spaces_around_it(self):
+        padded = f" {OTHER}"
+        for folder, sections in ((self.before, previous()), (self.after, healthy())):
+            self.save(folder, sections, padded)
+        found = self.findings(
+            HEADER
+            + FIRST
+            + f"{OTHER},192.0.2.11,cisco_ios\n"
+            + f"{padded},192.0.2.12,cisco_ios\n"
+        )
+        self.assertEqual(found[SWITCH], "")
+        self.assertIn("share one output file", found[OTHER])
+        self.assertIn("share one output file", found[padded])
+
+    def test_duplicate_ip(self):
+        for first, second in (
+            ("192.0.2.10", "192.0.2.10"),
+            ("192.0.2.10", " 192.0.2.10 "),
+            ("2001:db8::1", "2001:DB8:0:0:0:0:0:1"),
+            ("host.example", "HOST.example."),
+            ("192.0.2.10", "192.0.002.10"),
+            ("192.0.2.10", "192.000.002.010."),
+            ("192.0.2.10", "::ffff:192.0.2.10"),
+            ("192.0.2.10", "::FFFF:c000:20a"),
+            ("192.0.2.10", "[::ffff:192.0.002.10]"),
+            ("2001:db8::1", "[2001:db8::1]"),
+        ):
+            with self.subTest(second=second):
+                found = self.findings(
+                    HEADER
+                    + f"{SWITCH},{first},cisco_ios\n"
+                    + f"{OTHER},{second},cisco_ios\n"
+                )
+                shared = f"devices.csv rows share one ip: {SWITCH}, {OTHER}"
+                self.assertEqual(found, {SWITCH: shared, OTHER: shared})
+
+    def test_blank_hostname_row_that_shares_an_ip(self):
+        self.only_first()
+        found = self.findings(HEADER + FIRST + ",192.0.2.10,cisco_ios\n")
+        shared = f"rows share one ip: {SWITCH}, (blank hostname, line 3)"
+        self.assertIn(shared, found[SWITCH])
+        self.assertIn(shared, found["(blank hostname, line 3)"])
+
+    def test_different_addresses_are_not_one_shared_ip(self):
+        for first, second in (
+            ("192.0.2.10", "192.0.2.100"),
+            ("192.0.2.1", "::192.0.2.1"),
+            ("sw010.example", "sw10.example"),
+            ("sw-010.0.0.1", "sw-10.0.0.1"),
+        ):
+            with self.subTest(second=second):
+                self.inventory(
+                    HEADER
+                    + f"{SWITCH},{first},cisco_ios\n"
+                    + f"{OTHER},{second},cisco_ios\n"
+                )
+                code, out, err = self.run_main()
+                self.assertEqual((code, err), (0, ""), out)
+
+    def test_blank_ips_are_not_one_shared_ip(self):
+        self.inventory(HEADER + f"{SWITCH},,cisco_ios\n{OTHER},,cisco_ios\n")
+        self.run_main()
+        for row in self.rows().values():
+            self.assertNotIn("share one ip", row["Findings"])
 
 
 class Arguments(CompareCase):
