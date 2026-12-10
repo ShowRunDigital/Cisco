@@ -1,0 +1,27 @@
+The fixtures without SYNTHETIC in their name are captures taken from the projects
+below, both under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0). They were modified: serial
+numbers, MAC addresses and hostnames were replaced with placeholders.
+SYNTHETIC_* files were written by hand and are not device captures.
+
+CiscoTestAutomation/genieparser
+  show_version_c9300_bundle.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowVersion/cli/equal/golden_output_c9300_output.txt
+  show_version_c3650_two_member.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowVersion/cli/equal/golden_output_3_output.txt
+  show_switch_provisioned.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowSwitch/cli/equal/golden_output_1_output.txt
+  show_boot_c9300.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowBoot/cli/equal/golden_output_cat9300_output.txt
+  show_install_summary.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowInstallSummary/cli/equal/golden_output_5_output.txt
+  show_inventory_c9300.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/cat9k/c9300/tests/ShowInventory/cli/equal/golden_output_2_output.txt
+
+networktocode/ntc-templates
+  show_switch_healthy.txt
+    https://raw.githubusercontent.com/networktocode/ntc-templates/master/tests/cisco_ios/show_switch_detail/cisco_ios_show_switch_01.raw
+  show_redundancy.txt
+    https://raw.githubusercontent.com/networktocode/ntc-templates/master/tests/cisco_ios/show_redundancy/cisco_ios_show_redundancy5.raw
+  show_platform.txt
+    https://raw.githubusercontent.com/networktocode/ntc-templates/master/tests/cisco_ios/show_platform/cisco_ios_show_platform.raw
