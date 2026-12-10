@@ -53,11 +53,12 @@ def healthy_outputs():
         "show version": fixture("SYNTHETIC_show_version_install_stack.txt"),
         "show inventory": fixture("show_inventory_c9300.txt"),
         "show switch": fixture("show_switch_healthy.txt"),
-        "show boot": fixture("show_boot_c9300.txt"),
-        "show install summary": fixture("show_install_summary.txt"),
+        "show boot": fixture("SYNTHETIC_show_boot_stack.txt"),
+        "show install summary": fixture("SYNTHETIC_show_install_summary_committed.txt"),
         "show redundancy": fixture("show_redundancy.txt"),
         "show platform": fixture("show_platform.txt"),
         "show ip interface brief": fixture("SYNTHETIC_show_ip_interface_brief.txt"),
+        "show file systems": fixture("show_file_systems_9300_stack.txt"),
     }
 
 
@@ -140,8 +141,11 @@ class HealthyTests(ReportCase):
         row = self.row_for(
             show_version=fixture("SYNTHETIC_show_version_install_single.txt"),
             show_switch=fixture("SYNTHETIC_show_switch_single.txt"),
+            show_boot=fixture("show_boot_c9300.txt"),
+            show_file_systems=fixture("show_file_systems_single.txt"),
         )
         self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(row["Findings"], "")
         self.assertEqual(row["Stack Members"], "1/1 Ready")
 
 
@@ -286,6 +290,20 @@ class SharedAddressTests(ReportCase):
 
 
 class UnreadableInputTests(ReportCase):
+    def test_line_break_in_a_column_name_is_an_error(self):
+        (self.base / "devices.csv").write_text(
+            'hostname,ip,device_type,"note\n'
+            'SW-1,192.0.2.10,cisco_ios,x"\n'
+            "SW-2,192.0.2.11,cisco_ios,y\n",
+            encoding="utf-8",
+        )
+        self.collect("SW-2")
+        done = self.run_report()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("a column name spans lines", done.stderr)
+        summary = self.base / "outputs" / "preflight_summary.csv"
+        self.assertFalse(summary.exists())
+
     def test_unclosed_quote_is_an_error_and_leaves_no_report(self):
         header = "hostname,ip,device_type,note\n"
         first = "SW-1,192.0.2.10,cisco_ios,"
@@ -448,12 +466,12 @@ class CommandErrorTests(ReportCase):
             "*Dec 10 08:00:00.000: %SYS-5-RESTART: System restarted",
         ):
             with self.subTest(message=message):
-                boot = fixture("show_boot_c9300.txt") + f"\n{message}\n"
+                boot = fixture("SYNTHETIC_show_boot_stack.txt") + f"\n{message}\n"
                 row = self.row_for(show_boot=boot)
                 self.assertEqual(row["Basic Status"], "ON TARGET", row)
 
     def test_command_line_in_output_does_not_end_the_section(self):
-        boot = fixture("show_boot_c9300.txt") + (
+        boot = fixture("SYNTHETIC_show_boot_stack.txt") + (
             "\nCommand: synthetic detail line\n% Invalid input detected\n"
         )
         self.assertReview(self.row_for(show_boot=boot), "CLI error in 'show boot'")
@@ -485,6 +503,244 @@ class CommandErrorTests(ReportCase):
     def test_without_commands_txt_nothing_passes(self):
         (self.base / "commands.txt").unlink()
         self.assertReview(self.row_for(), "commands.txt not found")
+
+
+def changed(text, old, new, count=-1):
+    """Replace text that must be there."""
+    assert old in text, old
+    return text.replace(old, new, count)
+
+
+class InstallSummaryTests(ReportCase):
+    def summary(self, old, new, count=-1):
+        text = fixture("SYNTHETIC_show_install_summary_committed.txt")
+        return self.row_for(show_install_summary=changed(text, old, new, count))
+
+    def assertNotOnTarget(self, text, *words):
+        self.assertReview(self.row_for(show_install_summary=text), *words)
+
+    def test_captured_uncommitted_switch_is_review(self):
+        self.assertNotOnTarget(
+            fixture("show_install_summary.txt"),
+            "uncommitted",
+            "No committed image for switch 3",
+        )
+
+    def test_uncommitted_or_deactivated_row_beside_committed_is_review(self):
+        for row in ("IMG   U", "SMU   U", "IMG   D", "SMU   D"):
+            with self.subTest(row=row):
+                got = self.summary(
+                    "IMG   C    17.15.03.0.5371",
+                    f"IMG   C    17.15.03.0.5371\n{row}    flash:x.bin",
+                )
+                self.assertReview(got, "uncommitted")
+
+    def test_group_without_a_committed_image_is_review(self):
+        for row in ("IMG   I", "SMU   C"):
+            with self.subTest(row=row):
+                got = self.summary("IMG   C", row)
+                self.assertReview(got, "No committed image for switch 1 2")
+
+    def test_member_without_a_group_is_review(self):
+        got = self.summary("[ Switch 1 2 ]", "[ Switch 1 ]")
+        self.assertReview(got, "No committed image for switch 2")
+
+    def test_inactive_row_beside_committed_is_a_note(self):
+        got = self.summary(
+            "IMG   C", "IMG   I    17.12.04.0.1\nIMG   C"
+        )
+        self.assertEqual(got["Basic Status"], "ON TARGET", got)
+        self.assertIn("Note: inactive package", got["Findings"])
+
+    def test_auto_abort_timer_must_be_inactive(self):
+        for timer in (
+            "Auto abort timer: active on install_activate, "
+            "time before rollback - 01:49:42",
+            "Auto abort timer: unknown",
+            "",
+        ):
+            with self.subTest(timer=timer):
+                got = self.summary("Auto abort timer: inactive", timer)
+                self.assertReview(got, "Auto abort timer")
+
+    def test_other_layouts_are_review(self):
+        healthy = fixture("SYNTHETIC_show_install_summary_committed.txt")
+        for label, text in (
+            ("extra line", changed(healthy, "IMG   C", "Packages:\nIMG   C")),
+            ("new state", changed(healthy, "IMG   C", "IMG   X    1.0\nIMG   C")),
+            ("route processor", changed(healthy, "Switch 1 2", "R0 R1")),
+            ("no group", changed(healthy, "[ Switch 1 2 ] Installed", "Installed")),
+            ("no columns", changed(healthy, "Type  St", "Package  State")),
+            ("other legend", changed(healthy, "I - Inactive", "A - Added")),
+        ):
+            with self.subTest(label=label):
+                self.assertNotOnTarget(text, "install summary layout not recognised")
+
+    def test_echo_prompt_and_syslog_lines_are_allowed(self):
+        healthy = fixture("SYNTHETIC_show_install_summary_committed.txt")
+        text = (
+            "switch#show install summary\n"
+            f"{healthy}\n"
+            "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console\n"
+            "switch#\n"
+        )
+        row = self.row_for(show_install_summary=text)
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+
+
+class BootTests(ReportCase):
+    CURRENT = "Current Boot Variables:\nBOOT variable = flash:packages.conf;"
+    NEXT = "next reload:\nBOOT variable = flash:packages.conf;"
+
+    def boot(self, old, new, count=-1):
+        text = fixture("SYNTHETIC_show_boot_stack.txt")
+        return self.row_for(show_boot=changed(text, old, new, count))
+
+    def flat(self, boot="bootflash:packages.conf;", manual="= no", standby=True):
+        lines = [
+            f"BOOT variable = {boot}",
+            f"MANUAL_BOOT variable {manual}",
+            "BAUD variable = 9600",
+        ]
+        if standby:
+            lines += [f"Standby {line}" for line in lines]
+        return "\n".join(lines) + "\n"
+
+    def test_boot_variable_must_be_packages_conf(self):
+        for value in (
+            "flash:cat9k_iosxe.17.15.06.SPA.bin;",
+            "bootflash:/packages.conf;",
+            "flash:packages.conf;flash:cat9k_iosxe.bin;",
+            "",
+        ):
+            for part in (self.CURRENT, self.NEXT):
+                with self.subTest(value=value, part=part):
+                    new = part.replace("flash:packages.conf;", value)
+                    # Only the second member is wrong.
+                    text = fixture("SYNTHETIC_show_boot_stack.txt")
+                    head, found, tail = text.rpartition(part)
+                    self.assertTrue(found)
+                    got = self.row_for(show_boot=head + new + tail)
+                    self.assertReview(got, "BOOT variable", "switch 2")
+
+    def test_trailing_semicolon_and_bootflash_are_accepted(self):
+        for value in ("flash:packages.conf", "bootflash:packages.conf;"):
+            with self.subTest(value=value):
+                got = self.boot("flash:packages.conf;", value)
+                self.assertEqual(got["Basic Status"], "ON TARGET", got)
+
+    def test_missing_boot_variable_is_review(self):
+        for part in (self.CURRENT, self.NEXT):
+            for new in ("BOOT variable does not exist", ""):
+                with self.subTest(part=part, new=new):
+                    old_line = "BOOT variable = flash:packages.conf;"
+                    got = self.boot(part, part.replace(old_line, new), 1)
+                    self.assertReview(got, "BOOT variable", "switch 1")
+
+    def test_wrapped_boot_variable_is_review(self):
+        got = self.boot(self.NEXT, self.NEXT + "\nflash:other.bin;", 1)
+        self.assertReview(got, "show boot not readable")
+
+    def test_manual_boot_must_be_no(self):
+        for new in ("Manual Boot = yes", ""):
+            with self.subTest(new=new):
+                got = self.boot("Manual Boot = no", new, 1)
+                self.assertReview(got, "Manual boot", "switch 1")
+
+    def test_member_without_a_boot_block_is_review(self):
+        row = self.row_for(show_boot=fixture("show_boot_c9300.txt"))
+        self.assertReview(row, "show boot has no block for switch 2")
+
+    def test_flat_layout_that_is_ready_passes(self):
+        for standby in (False, True):
+            with self.subTest(standby=standby):
+                row = self.row_for(show_boot=self.flat(standby=standby))
+                self.assertEqual(row["Basic Status"], "ON TARGET", row)
+
+    def test_flat_layout_that_is_not_ready_is_review(self):
+        for label, text, word in (
+            ("image", self.flat(boot="flash:x.bin;"), "BOOT variable"),
+            ("manual", self.flat(manual="= yes"), "Manual boot"),
+            ("no manual", self.flat(manual="does not exist"), "Manual boot"),
+            (
+                "standby image",
+                changed(
+                    self.flat(),
+                    "Standby BOOT variable = bootflash:packages.conf;",
+                    "Standby BOOT variable = bootflash:x.bin;",
+                ),
+                "BOOT variable",
+            ),
+            (
+                "standby manual",
+                changed(
+                    self.flat(),
+                    "Standby MANUAL_BOOT variable = no",
+                    "Standby MANUAL_BOOT variable = yes",
+                ),
+                "Manual boot",
+            ),
+        ):
+            with self.subTest(label=label):
+                self.assertReview(self.row_for(show_boot=text), word)
+
+    def test_unreadable_show_boot_is_review(self):
+        for text in (
+            "BOOT path-list      : flash:c2960.bin\nManual Boot         : no\n",
+            "Current Boot Variables:\nBOOT variable = flash:packages.conf;\n"
+            "Manual Boot = no\n",
+        ):
+            with self.subTest(text=text):
+                row = self.row_for(show_boot=text)
+                self.assertReview(row, "show boot not readable")
+
+
+class FreeSpaceTests(ReportCase):
+    def files(self, old, new):
+        text = fixture("show_file_systems_9300_stack.txt")
+        return self.row_for(show_file_systems=changed(text, old, new))
+
+    def test_each_flash_needs_1_gb_free(self):
+        for free in ("4835155968", "3943694336", "4922015744"):
+            with self.subTest(free=free):
+                got = self.files(free, " 999999999")
+                self.assertReview(got, "Less than 1 GB free", "999999999")
+
+    def test_exactly_1_gb_free_is_enough(self):
+        got = self.files("3943694336", "1000000000")
+        self.assertEqual(got["Basic Status"], "ON TARGET", got)
+
+    def test_bootflash_alone_is_checked(self):
+        text = changed(
+            fixture("show_file_systems_single.txt"), "flash:\n", "bootflash:\n"
+        )
+        text = changed(text, "9936510976", "       100")
+        row = self.row_for(show_file_systems=text)
+        self.assertReview(row, "Less than 1 GB free on bootflash:")
+
+    def test_unreadable_file_systems_are_review(self):
+        healthy = fixture("show_file_systems_9300_stack.txt")
+        for label, text in (
+            ("no free size", changed(healthy, "3943694336", "         -")),
+            ("bad row", changed(healthy, "3943694336", "3.9G")),
+            ("no header", changed(healthy, "Free(b)", "Avail")),
+            ("no flash", "  Size(b)  Free(b)  Type  Flags  Prefixes\n"),
+        ):
+            with self.subTest(label=label):
+                row = self.row_for(show_file_systems=text)
+                self.assertReview(row, "Free flash space not readable")
+
+    def test_numbered_listing_missing_a_member_is_review(self):
+        got = self.files("flash-2: stby-flash:", "stby-flash:")
+        self.assertReview(got, "show file systems has no flash for switch 2")
+
+    def test_unnumbered_listing_on_a_stack_says_what_was_checked(self):
+        row = self.row_for(show_file_systems=fixture("show_file_systems_single.txt"))
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertIn(
+            "Note: free space checked only on the flash listed (flash:)",
+            row["Findings"],
+        )
 
 
 class VersionTests(ReportCase):

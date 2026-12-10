@@ -7,3 +7,4 @@ show install summary
 show redundancy
 show platform
 show ip interface brief
+show file systems

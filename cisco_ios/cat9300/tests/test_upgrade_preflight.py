@@ -453,6 +453,10 @@ class CollectorTests(unittest.TestCase):
                     f'hostname,ip,device_type,"x\n{first}\n',
                     "unexpected end of data",
                 ),
+                "opened in the header, closed on a row": (
+                    f'hostname,ip,device_type,"x\n{first}y"\n{second}z\n',
+                    "a column name spans lines",
+                ),
             }
         )
 
