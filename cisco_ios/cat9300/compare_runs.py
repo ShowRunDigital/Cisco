@@ -8,6 +8,12 @@
 # show platform, interfaces and inventory. Nothing else
 # is checked, so exit 0 is not proof of a good upgrade.
 #
+# devices.csv needs hostname and ip columns. A blank
+# hostname, or a hostname or ip used twice, needs review.
+# A file whose rows cannot be trusted stops the run: an
+# unclosed quote, a name or value that spans lines, or
+# more fields than columns.
+#
 # Exit codes:
 #   0  nothing worse only in what was checked
 #   1  something needs review
@@ -16,6 +22,7 @@
 
 import argparse
 import csv
+import ipaddress
 import os
 import re
 import sys
@@ -548,30 +555,101 @@ def compare_switch(hostname, before_file, after_file):
 # ---- Compare every switch
 
 
-# The hostnames in devices.csv, or an empty list.
+# Returns (line number, hostname, ip) for each row of
+# devices.csv. A file that may have lost or merged rows is
+# refused as a whole.
 def read_devices(file):
     if not file.is_file():
         return []
 
-    with file.open(newline="", encoding="utf-8-sig") as f:
-        return [row["hostname"] for row in csv.DictReader(f) if row.get("hostname")]
+    devices = []
+
+    try:
+        with file.open(newline="", encoding="utf-8-sig") as f:
+            # strict=True makes a quote that never closes an error.
+            reader = csv.DictReader(f, strict=True)
+            columns = reader.fieldnames or []
+
+            # Such a name or value has swallowed other rows.
+            if any("\n" in name or "\r" in name for name in columns):
+                raise csv.Error("a column name spans lines")
+
+            missing = [name for name in ("hostname", "ip") if name not in columns]
+
+            if columns and missing:
+                raise csv.Error(f"missing column(s): {', '.join(missing)}")
+
+            for row in reader:
+                where = f"line {reader.line_num}:"
+                # DictReader keeps extra values in a list under None.
+                values = [*row.values(), *row.get(None, [])]
+
+                if any("\n" in v or "\r" in v for v in values if isinstance(v, str)):
+                    raise csv.Error(f"{where} a value spans lines")
+
+                if None in row:
+                    raise csv.Error(f"{where} more fields than the header has columns")
+
+                devices.append(
+                    (reader.line_num, row["hostname"] or "", row["ip"] or "")
+                )
+
+    except csv.Error as error:
+        raise csv.Error(f"cannot read devices.csv: {error}") from error
+
+    return devices
 
 
-def compare_folders(before, after, inventory):
+# One spelling for each address, to find repeats.
+def address_key(ip):
+    try:
+        return str(ipaddress.ip_address(ip.strip()))
+    except ValueError:
+        return ip.strip().rstrip(".").casefold()
+
+
+def blank_label(line):
+    return f"(blank hostname, line {line})"
+
+
+# Only one switch answers at an ip, so rows that share one
+# cannot all have been contacted. Returns {row label: finding}.
+def shared_addresses(devices):
+    users = {}
+
+    for line, name, ip in devices:
+        address = address_key(ip)
+
+        if address:
+            label = name if name.strip() else blank_label(line)
+            users.setdefault(address, []).append(label)
+
+    return {
+        label: "devices.csv rows share one ip: " + ", ".join(labels)
+        for labels in users.values()
+        if len(labels) > 1
+        for label in labels
+    }
+
+
+def compare_folders(before, after, devices):
     old = {file.stem: file for file in before.glob("*.txt")}
     new = {file.stem: file for file in after.glob("*.txt")}
+    inventory = [name for _, name, _ in devices if name.strip()]
+    same_address = shared_addresses(devices)
 
     # Every row in devices.csv is listed, so a switch that
     # neither run collected is not forgotten.
     hostnames = list(dict.fromkeys(inventory))
     hostnames += sorted((set(old) | set(new)) - set(hostnames))
 
-    # Names that differ at most in case write the same
-    # file, so that file cannot vouch for any of them.
+    # Names that differ at most in case, or in spaces around
+    # them, are one switch to the collector. Its file cannot
+    # vouch for any of them.
     same_file = {}
 
     for name in inventory:
-        same_file.setdefault(name.casefold(), []).append(name)
+        same_file.setdefault(name.strip().casefold(), []).append(name)
 
     rows = []
 
@@ -584,18 +662,44 @@ def compare_folders(before, after, inventory):
         elif hostname not in inventory:
             problems.append("Not listed in devices.csv")
 
-        sharing = same_file.get(hostname.casefold(), [])
+        sharing = same_file.get(hostname.strip().casefold(), [])
 
         if hostname in inventory and len(sharing) > 1:
             problems.append(
                 "devices.csv rows share one output file: " + ", ".join(sharing)
             )
 
+        if hostname in inventory and hostname in same_address:
+            problems.append(same_address[hostname])
+
         if problems:
             row["Findings"] = "; ".join(filter(None, [row["Findings"], *problems]))
             row["Result"] = "REVIEW"
 
         rows.append(row)
+
+    # A row without a hostname cannot be collected. It is still
+    # listed, so a switch is not silently left out.
+    for line, name, _ in devices:
+        if name.strip():
+            continue
+
+        label = blank_label(line)
+        findings = [f"Blank hostname in devices.csv line {line}"]
+
+        if label in same_address:
+            findings.append(same_address[label])
+
+        rows.append(
+            {
+                "Hostname": label,
+                "Before Version": "Unknown",
+                "After Version": "Unknown",
+                "Result": "REVIEW",
+                "Findings": "; ".join(findings),
+                "Notes": "",
+            }
+        )
 
     return rows
 
