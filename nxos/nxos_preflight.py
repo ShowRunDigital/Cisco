@@ -7,35 +7,66 @@ Inputs: devices_nxos.csv (header: hostname/ip/device/host/address, or one host p
         Optional fex column: yes/no per switch. no skips FEX-only commands.
         Without a fex column, all commands run as before.
         nxos_commands.txt (one SHOW command per line; # comments permitted)
+        Pipes are limited to read-only filters, spelled in full (see PIPE_FILTERS).
+        A command that still holds a <placeholder> is skipped and the device is REVIEW.
 Output: timestamped folder of per-device logs and summary.csv
+Exit:   0 every device COLLECTED or REVIEW; 1 any device FAILED or NOT_COLLECTED;
+        2 bad arguments or input files; 130 interrupted with Ctrl-C.
+
+Ctrl-C starts no further devices; sessions already open finish, then summary.csv is written.
+An authentication failure also stops further devices. Until one login has succeeded,
+devices are tried one at a time so a mistyped password is offered only once.
 
 Requires: pip install netmiko
 Use a read-only account on a trusted management network.
 This collector uses Netmiko defaults and does not verify SSH host keys.
 """
 import argparse
+import contextlib
 import csv
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
-from getpass import getpass
-from ipaddress import ip_address
-from pathlib import Path
+import os
 import re
+import signal
 import sys
 import threading
 import time
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime
+from getpass import getpass
+from hashlib import sha256
+from ipaddress import ip_address
+from pathlib import Path
 
 try:
     from netmiko import ConnectHandler
 except ImportError:
     sys.exit("Netmiko is missing. Install with: python -m pip install netmiko")
 
-PRINT_LOCK = threading.Lock()
-BAD_CLI = re.compile(r"(?im)^\s*(?:%\s*(?:invalid|incomplete|ambiguous|error)|invalid command|syntax error|command not found)")
+BAD_CLI = re.compile(r"(?im)^\s*(?:%\s*(?:invalid|incomplete|ambiguous|error|permission denied)"
+                     r"|invalid command|syntax error|command not found|error:|cmd exec error"
+                     r"|no such file or directory)")
+MISSING_FILE = re.compile(r"(?i)no such file or directory")
+CLI_MESSAGE = re.compile(r"(?m)^\s*%")
+# Same failure wording that nxos_report.py treats as a blocker.
+IMPACT_FAILURE = re.compile(r"(?i)pre[- ]upgrade check failed|unable to verify nxos image|no such file or directory"
+                            r"|installation (?:has )?failed|(?:not|in)compatible with (?:the )?(?:target|image)")
+# A quoted filter argument: only quotes that wrap a whole word or phrase count.
+QUOTED = re.compile(r'(?<![^\s|])"[^"]*"(?![^\s|])')
+PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]*>")
+PIPE_FILTERS = {'begin', 'count', 'egrep', 'exclude', 'grep', 'head', 'include', 'json', 'json-pretty',
+                'last', 'no-more', 'section', 'sort', 'uniq', 'wc', 'xml'}
+# These can name an output file in their Unix forms, so only plain flags are accepted.
+FLAGS_ONLY_FILTERS = {'sort', 'uniq', 'wc'}
 VERSION = re.compile(r"(?im)(?:NXOS:\s*version|NX-OS\s+version|system:\s+version)\s*([^\r\n]+)")
 
 HOST_COLUMNS = {'hostname', 'host', 'device'}
 IP_COLUMNS = {'management_ip', 'mgmt_ip', 'ip', 'ip_address', 'address'}
+# First-line words (ignoring _ and -) that mean an unsupported header, not a device.
+HEADER_WORDS = {'devicename', 'devices', 'dnsname', 'fex', 'fqdn', 'hostip', 'hostname', 'hostnames', 'hosts',
+                'ipaddr', 'managementip', 'mgmt', 'mgmtaddress', 'name', 'names', 'node', 'nodename', 'nodes',
+                'server', 'switch', 'switches', 'switchname', 'sysname', 'system', 'target', 'targets'}
+HOST_SYNTAX = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_.])?")
 
 
 def read_device_rows(path):
@@ -50,14 +81,35 @@ def find_column(header, names):
     return next((i for i, name in enumerate(header) if name in names), None)
 
 
+def is_host(value):
+    try:
+        ip_address(value)
+        return True
+    except ValueError:
+        return bool(HOST_SYNTAX.fullmatch(value))
+
+
 def load_hosts(path):
     records = read_device_rows(path)
     first = [c.strip().lower() for c in records[0]]
     idx = find_column(first, HOST_COLUMNS)
     if idx is None:
         idx = find_column(first, IP_COLUMNS)
-    raw = (r[idx].strip() for r in records[1:] if len(r) > idx) if idx is not None else (r[0].strip() for r in records)
-    return list(dict.fromkeys(h for h in raw if h))
+    if idx is None:
+        # Headerless form: one host per line.
+        if re.sub(r'[_-]', '', first[0]) in HEADER_WORDS or any(c for r in records for c in map(str.strip, r[1:])):
+            raise ValueError(f"Unrecognised header or extra columns in {path}: use a hostname or ip header, "
+                             "or one host per line")
+        hosts = [r[0].strip() for r in records]
+        for index, host in enumerate(hosts, start=1):
+            if not is_host(host):
+                raise ValueError(f"Entry #{index} in {path} is not a hostname or IP address: {host!r}")
+    else:
+        hosts = [r[idx].strip() if idx < len(r) else '' for r in records[1:]]
+        for index, host in enumerate(hosts, start=1):
+            if not host:
+                raise ValueError(f"Blank {first[idx]} for inventory entry #{index} in {path}")
+    return list(dict.fromkeys(hosts))
 
 
 def load_ip_targets(path):
@@ -126,33 +178,87 @@ def is_fex_command(cmd):
                 and any(token in {'fex-fabric', 'fex-intf'} for token in tokens[2:])))
 
 
+def is_read_only(cmd):
+    text = PLACEHOLDER.sub('placeholder', cmd)
+    if (not re.match(r'show\s', text, flags=re.IGNORECASE) or any(c in ';&<>`' or (c < ' ' and c != '\t') for c in text)
+            or any(token in text for token in ('$(', '\\n', '\\"'))):
+        return False
+    if '"' in text.partition('|')[0]:
+        return False
+    text = QUOTED.sub('pattern', text)
+    if '"' in text:
+        return False
+    parts = text.split('|')
+    for part in parts[1:]:
+        words = part.lower().split()
+        if not words or words[0] not in PIPE_FILTERS:
+            return False
+        if words[0] in FLAGS_ONLY_FILTERS and not all(re.fullmatch(r'-[a-np-z]+', w) for w in words[1:]):
+            return False
+    return True
+
+
 def load_commands(path):
     commands = []
     for line in path.read_text(encoding='utf-8-sig').splitlines():
         cmd = line.strip()
         if not cmd or cmd.startswith('#'):
             continue
-        # Explicitly keep this collector read-only. Semicolons and newlines are rejected.
-        if not re.match(r'^show\s+', cmd, flags=re.I) or ';' in cmd or '\\n' in cmd:
-            raise ValueError(f"Only read-only 'show ...' commands are allowed: {cmd}")
+        # Explicitly keep this collector read-only: no redirection, chaining or writing filters.
+        if not is_read_only(cmd):
+            raise ValueError("Only read-only 'show ...' commands with ordinary pipe filters "
+                             f"({', '.join(sorted(PIPE_FILTERS))}) are allowed: {cmd}")
         commands.append(cmd)
     if not commands:
         raise ValueError(f"No show commands found in {path}")
     return commands
 
+
 def safe_name(name):
     return re.sub(r'[^A-Za-z0-9_.-]+', '_', name)[:100]
+
+
+def log_names(labels):
+    """Give every device its own log file, including on case-insensitive disks."""
+    folded = {}
+    for label in labels:
+        other = folded.setdefault(label.casefold(), label)
+        if other != label:
+            raise ValueError(f"Device names differ only in letter case: {other} and {label}")
+    shared = Counter(safe_name(label).casefold() for label in labels)
+    names, used = {}, set()
+    for label in labels:
+        stem = safe_name(label)
+        if shared[stem.casefold()] > 1:
+            stem = f'{stem[:91]}-{sha256(label.encode()).hexdigest()[:8]}'
+        candidate, number = stem, 2
+        while candidate.casefold() in used:
+            candidate, number = f'{stem}-{number}', number + 1
+        used.add(candidate.casefold())
+        names[label] = f'{candidate}.txt'
+    return names
+
 
 def is_impact(cmd):
     return cmd.lower().split()[:4] == ['show', 'install', 'all', 'impact']
 
 
 def classify(cmd, output):
-    if BAD_CLI.search(output) or (is_impact(cmd) and not output.strip()):
+    if is_impact(cmd) and IMPACT_FAILURE.search(output):
+        # Not COMMAND_ERROR: nxos_report.py then still shows the installer's own reason.
+        return 'IMPACT_FAILED'
+    lines = [line for line in output.splitlines() if line.strip()]
+    # Longer output (logs, running-config) may merely quote the missing-file text.
+    missing = MISSING_FILE.search(output) and (len(lines) <= 3 or cmd.lower().split()[:2] == ['show', 'file'])
+    if BAD_CLI.search(output) or missing or (is_impact(cmd) and not lines):
         return 'COMMAND_ERROR'
     if is_impact(cmd):
         # A returned impact report is not an ISSU pass.
         return 'REVIEW_IMPACT'
+    if not lines:
+        return 'REVIEW_EMPTY'
+    if CLI_MESSAGE.search(output):
+        return 'REVIEW_MESSAGE'
     if cmd.lower().split() == ['show', 'version'] and not VERSION.search(output):
         return 'REVIEW_VERSION'
     return 'OK'
@@ -165,6 +271,8 @@ def new_result(host):
 
 
 def device_status(result, require_impact=False):
+    if result['connection'] == 'NOT_ATTEMPTED':
+        return 'NOT_COLLECTED'
     if result['connection'] != 'SUCCESS' or result['command_errors'] or result['error']:
         return 'FAILED'
     if result['needs_review'] or (require_impact and result['impact'] == 'NOT_RUN'):
@@ -172,24 +280,73 @@ def device_status(result, require_impact=False):
     return 'COLLECTED'
 
 
+class NotStarted(Exception):
+    pass
+
+
+def is_auth_failure(error):
+    # Matched by name so that Netmiko's and Paramiko's classes both count.
+    return any('authentication' in cls.__name__.lower() for cls in type(error).__mro__)
+
+
+class Gate:
+    """Decides whether another device may be offered the credentials."""
+
+    def __init__(self):
+        self.stop = threading.Event()
+        self.proven = threading.Event()
+        self.lock = threading.Lock()
+        self.reason = ''
+
+    def halt(self, reason):
+        if not self.stop.is_set():
+            self.reason = reason
+            self.stop.set()
+
+    def connect(self, host, factory):
+        if not self.proven.is_set():
+            with self.lock:
+                if not self.proven.is_set():
+                    return self._attempt(host, factory)
+        return self._attempt(host, factory)
+
+    def _attempt(self, host, factory):
+        if self.stop.is_set():
+            raise NotStarted(self.reason)
+        try:
+            conn = factory()
+        except Exception as e:
+            if is_auth_failure(e):
+                self.halt(f'Not attempted: authentication failed on {host}')
+            raise
+        self.proven.set()
+        return conn
+
+
 def worker(host, username, password, secret, commands, output_dir, timeout, impact_timeout,
-           connect_address=None, fex_enabled=True):
-    filename = output_dir / f'{safe_name(host)}.txt'
+           connect_address=None, fex_enabled=True, log_name=None, gate=None):
+    filename = output_dir / (log_name or f'{safe_name(host)}.txt')
+    gate = gate or Gate()
     result = new_result(host)
     started = time.monotonic()
     conn = None
+    created = False
     try:
-        conn = ConnectHandler(device_type='cisco_nxos', host=connect_address or host, username=username,
+        conn = gate.connect(host, lambda: ConnectHandler(device_type='cisco_nxos', host=connect_address or host, username=username,
                               password=password, secret=secret or '', timeout=timeout,
                               conn_timeout=timeout, auth_timeout=timeout, banner_timeout=timeout,
-                              fast_cli=False)
+                              fast_cli=False))
         result['connection'] = 'SUCCESS'
-        with filename.open('w', encoding='utf-8') as log:
+        with filename.open('x', encoding='utf-8') as log:
+            created = True
             log.write(f'DEVICE: {host}\nCOLLECTED: {datetime.now().isoformat(timespec="seconds")}\n')
             selected = []
             for cmd in commands:
                 if not fex_enabled and is_fex_command(cmd):
                     log.write(f'[SKIPPED: inventory fex=no] {cmd}\n')
+                elif PLACEHOLDER.search(cmd):
+                    result['needs_review'] += 1
+                    log.write(f'[SKIPPED: unedited placeholder] {cmd}\n')
                 else:
                     selected.append(cmd)
             for index, cmd in enumerate(selected, start=1):
@@ -213,20 +370,26 @@ def worker(host, username, password, secret, commands, output_dir, timeout, impa
                 if impact:
                     if status == 'COMMAND_ERROR':
                         result['impact'] = 'COMMAND_FAILED'
-                    elif result['impact'] != 'COMMAND_FAILED':
+                    elif status == 'IMPACT_FAILED':
+                        result['impact'] = 'IMPACT_FAILED'
+                    elif result['impact'] not in {'COMMAND_FAILED', 'IMPACT_FAILED'}:
                         result['impact'] = 'REVIEW_OUTPUT'
-                if status == 'COMMAND_ERROR':
+                if status in {'COMMAND_ERROR', 'IMPACT_FAILED'}:
                     result['command_errors'] += 1
                 elif status.startswith('REVIEW_'):
                     result['needs_review'] += 1
                 else:
                     result['commands_ok'] += 1
                 log.write(f'\n[COLLECTOR STATUS: {status}]\n')
+    except NotStarted as e:
+        result['connection'] = 'NOT_ATTEMPTED'
+        result['error'] = str(e)
     except Exception as e:
         result['error'] = f'{type(e).__name__}: {e}'
         phase = 'CONNECTION' if conn is None else 'COLLECTION'
         try:
-            with filename.open('a', encoding='utf-8') as log:
+            # Append only to a log this run created; never touch someone else's file.
+            with filename.open('a' if created else 'x', encoding='utf-8') as log:
                 log.write(f'\n{phase} FAILED for {host}: {result["error"]}\n')
         except OSError:
             # The CSV carries the failure if this device's log can't be written.
@@ -240,65 +403,129 @@ def worker(host, username, password, secret, commands, output_dir, timeout, impa
         result['seconds'] = round(time.monotonic() - started, 1)
     return result
 
-def main():
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError('must be 1 or more')
+    return value
+
+
+def check_output(path):
+    """Fail before the password prompt if the output folder cannot be made; create nothing."""
+    existing = next(p for p in (path, *path.parents) if os.path.lexists(p))
+    if not existing.is_dir() or not os.access(existing, os.W_OK | os.X_OK):
+        raise ValueError(f"--output is not usable: {existing} is not a writable folder")
+
+
+@contextlib.contextmanager
+def stop_on_ctrl_c(gate, interrupted):
+    def handler(signum, frame):
+        interrupted.set()
+        gate.halt('Not attempted: interrupted with Ctrl-C')
+        print('\nCtrl-C: starting no more devices; waiting for open sessions, then writing summary.csv.',
+              file=sys.stderr, flush=True)
+
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description='Read-only parallel Cisco Nexus preflight collector')
     parser.add_argument('--devices', default='devices_nxos.csv')
     parser.add_argument('--use-ip', action='store_true',
                         help='Connect to the literal management IP in the inventory instead of the hostname')
     parser.add_argument('--commands', default='nxos_commands.txt')
     parser.add_argument('--output', default='nxos_reports')
-    parser.add_argument('--workers', type=int, default=5)
-    parser.add_argument('--timeout', type=int, default=60, help='Normal command timeout in seconds')
-    parser.add_argument('--impact-timeout', type=int, default=600, help='Long-running impact check timeout')
+    parser.add_argument('--workers', type=positive_int, default=5)
+    parser.add_argument('--timeout', type=positive_int, default=60, help='Normal command timeout in seconds')
+    parser.add_argument('--impact-timeout', type=positive_int, default=600, help='Long-running impact check timeout')
     parser.add_argument('--require-impact', action='store_true',
                         help='Mark hosts without an impact report as REVIEW')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     devices = Path(args.devices)
     try:
         targets = load_ip_targets(devices) if args.use_ip else [(host, None) for host in load_hosts(devices)]
         fex_settings = load_fex_settings(devices, args.use_ip)
         if not targets:
             raise ValueError(f"No devices in {devices}")
-    except (OSError, ValueError) as e:
+        names = log_names([host for host, _ in targets])
+        commands = load_commands(Path(args.commands))
+        check_output(Path(args.output))
+    except (OSError, ValueError, csv.Error) as e:
         parser.error(str(e))
-    commands = load_commands(Path(args.commands))
+    for cmd in commands:
+        if PLACEHOLDER.search(cmd):
+            print(f'WARNING: unedited placeholder, command will be skipped (devices marked REVIEW): {cmd}',
+                  file=sys.stderr)
     username = input('NX-OS SSH username: ').strip()
     password = getpass('NX-OS SSH password: ')
     secret = ''  # Enable secret usually not needed for Nexus show commands.
     if not username or not password:
         sys.exit('Username and password are required.')
     output_dir = Path(args.output) / datetime.now().strftime('%Y%m%d_%H%M%S')
-    output_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=False)
+    except OSError as e:
+        sys.exit(f'Cannot create output folder: {e}')
     print(f'\nStarting {len(targets)} devices; {len(commands)} commands; {min(args.workers,len(targets))} concurrent sessions')
     print(f'Output: {output_dir.resolve()}\n', flush=True)
     results = []
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        futures = {pool.submit(worker, host, username, password, secret, commands,
-                               output_dir, args.timeout, args.impact_timeout, address,
-                               fex_settings.get(host, True)): host
-                   for host, address in targets}
-        for completed, future in enumerate(as_completed(futures), 1):
-            try:
-                r = future.result()
-            except Exception as e:
-                r = new_result(futures[future])
-                r['error'] = f'Worker failed: {type(e).__name__}: {e}'
-            status = r['status'] = device_status(r, args.require_impact)
-            results.append(r)
-            with PRINT_LOCK:
-                print(f'[{completed}/{len(targets)}] {r["device"]:<25} {status:<7} '
-                      f'commands={r["commands_ok"]} errors={r["command_errors"]} '
-                      f'review={r["needs_review"]} {r["seconds"]}s', flush=True)
+
+    def record(r):
+        status = r['status'] = device_status(r, args.require_impact)
+        results.append(r)
+        print(f'[{len(results)}/{len(targets)}] {r["device"]:<25} {status:<7} '
+              f'commands={r["commands_ok"]} errors={r["command_errors"]} '
+              f'review={r["needs_review"]} {r["seconds"]}s', flush=True)
+
+    gate = Gate()
+    interrupted = threading.Event()
     summary = output_dir / 'summary.csv'
-    columns = ['device','connection','status','version','commands_ok','command_errors',
-               'needs_review','impact','seconds','error']
-    with summary.open('w', newline='', encoding='utf-8') as f:
-        writer = csv.DictWriter(f, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(sorted(results, key=lambda x:x['device']))
+    with stop_on_ctrl_c(gate, interrupted):
+        pending = deque(targets)
+        running = {}
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            while running or (pending and not gate.stop.is_set()):
+                # Submit only what can start now, so a stop leaves nothing queued.
+                while pending and len(running) < args.workers and not gate.stop.is_set():
+                    host, address = pending.popleft()
+                    future = pool.submit(worker, host, username, password, secret, commands,
+                                         output_dir, args.timeout, args.impact_timeout, address,
+                                         fex_settings.get(host, True), names[host], gate)
+                    running[future] = host
+                # The timeout lets Ctrl-C be handled on platforms where waits block signals.
+                done, _ = wait(running, timeout=0.5, return_when=FIRST_COMPLETED)
+                for future in done:
+                    host = running.pop(future)
+                    try:
+                        r = future.result()
+                    except Exception as e:
+                        r = new_result(host)
+                        r['error'] = f'Worker failed: {type(e).__name__}: {e}'
+                    record(r)
+        for host, _ in pending:
+            r = new_result(host)
+            r['connection'], r['error'] = 'NOT_ATTEMPTED', gate.reason
+            record(r)
+        columns = ['device','connection','status','version','commands_ok','command_errors',
+                   'needs_review','impact','seconds','error']
+        with summary.open('x', newline='', encoding='utf-8') as f:
+            writer = csv.DictWriter(f, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(sorted(results, key=lambda x:x['device']))
     print(f'\nCompleted: {sum(r["connection"] == "SUCCESS" for r in results)}/{len(results)} connected')
+    not_collected = sum(r['status'] == 'NOT_COLLECTED' for r in results)
+    if not_collected:
+        print(f'NOT COLLECTED: {not_collected} device(s). {gate.reason}')
     print(f'Summary: {summary.resolve()}')
     print('NOTE: REVIEW_OUTPUT is expected for impact checks; inspect them manually for ISSU/EPLD/BIOS and traffic disruption.')
+    if interrupted.is_set():
+        return 130
+    return 1 if any(r['status'] in {'FAILED', 'NOT_COLLECTED'} for r in results) else 0
+
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
