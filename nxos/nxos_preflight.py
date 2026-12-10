@@ -2,11 +2,15 @@
 """Read-only Nexus NX-OS preflight collector for NX-OS upgrades.
 
 Inputs: devices_nxos.csv (header: hostname/ip/device/host/address, or one host per line)
+        Without a header, the first line must be an IP address, a name with a number in it
+        (no underscore; IPv4/IPv6 do not count) or a name sharing its domain with another line;
+        otherwise add a "hostname" header.
         Add a management_ip column and use --use-ip to bypass hostname DNS.
         Example row under hostname,management_ip: nexus-core1.example.com,192.0.2.10
         Optional fex column: yes/no per switch. no skips FEX-only commands.
         Without a fex column, all commands run as before.
         nxos_commands.txt (one SHOW command per line; # comments permitted)
+        Commands are printable ASCII (tab allowed).
         Pipes are limited to read-only filters, spelled in full (see PIPE_FILTERS).
         A command that still holds a <placeholder> is skipped and the device is REVIEW.
 Output: timestamped folder of per-device logs and summary.csv
@@ -44,13 +48,14 @@ except ImportError:
     sys.exit("Netmiko is missing. Install with: python -m pip install netmiko")
 
 BAD_CLI = re.compile(r"(?im)^\s*(?:%\s*(?:invalid|incomplete|ambiguous|error|permission denied)"
-                     r"|invalid command|syntax error|command not found|error:|cmd exec error"
-                     r"|no such file or directory)")
+                     r"|invalid command|syntax error|command not found|error\s*:|error executing command|cmd exec error"
+                     r"|command authorization failed|permission denied|no such file or directory)")
 MISSING_FILE = re.compile(r"(?i)no such file or directory")
 CLI_MESSAGE = re.compile(r"(?m)^\s*%")
 # Same failure wording that nxos_report.py treats as a blocker.
 IMPACT_FAILURE = re.compile(r"(?i)pre[- ]upgrade check failed|unable to verify nxos image|no such file or directory"
-                            r"|installation (?:has )?failed|(?:not|in)compatible with (?:the )?(?:target|image)")
+                            r"|install(?:ation)? (?:has )?failed|compatibility check (?:has )?failed"
+                            r"|(?:not|in)compatible with (?:the )?(?:target|image)")
 # A quoted filter argument: only quotes that wrap a whole word or phrase count.
 QUOTED = re.compile(r'(?<![^\s|])"[^"]*"(?![^\s|])')
 PLACEHOLDER = re.compile(r"<[A-Za-z][A-Za-z0-9_.-]*>")
@@ -62,11 +67,9 @@ VERSION = re.compile(r"(?im)(?:NXOS:\s*version|NX-OS\s+version|system:\s+version
 
 HOST_COLUMNS = {'hostname', 'host', 'device'}
 IP_COLUMNS = {'management_ip', 'mgmt_ip', 'ip', 'ip_address', 'address'}
-# First-line words (ignoring _ and -) that mean an unsupported header, not a device.
-HEADER_WORDS = {'devicename', 'devices', 'dnsname', 'fex', 'fqdn', 'hostip', 'hostname', 'hostnames', 'hosts',
-                'ipaddr', 'managementip', 'mgmt', 'mgmtaddress', 'name', 'names', 'node', 'nodename', 'nodes',
-                'server', 'switch', 'switches', 'switchname', 'sysname', 'system', 'target', 'targets'}
 HOST_SYNTAX = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_.])?")
+# The digit in IPv4, ip6 or v4 does not make a column heading look like a device name.
+IP_VERSION = re.compile(r"(?i)(?:ipv?|(?<![a-z])v)[46](?!\d)")
 
 
 def read_device_rows(path):
@@ -81,12 +84,32 @@ def find_column(header, names):
     return next((i for i, name in enumerate(header) if name in names), None)
 
 
-def is_host(value):
+def is_ip(value):
     try:
         ip_address(value)
         return True
     except ValueError:
-        return bool(HOST_SYNTAX.fullmatch(value))
+        return False
+
+
+def is_host(value):
+    return is_ip(value) or bool(HOST_SYNTAX.fullmatch(value))
+
+
+def is_plainly_host(value, others):
+    """True only if the first line of a headerless list cannot be a column heading."""
+    if is_ip(value):
+        return True
+    if not is_host(value) or '_' in value:
+        return False
+    # A lone word above a column of addresses is a heading, even with a number (Column1).
+    if '.' not in value and others and all(map(is_ip, others)):
+        return False
+    if re.search(r'\d', IP_VERSION.sub('', value)):
+        return True
+    domain = value.lower().partition('.')[2]
+    return bool(domain) and any(o.lower() != value.lower() and o.lower().partition('.')[2] == domain
+                                for o in others)
 
 
 def load_hosts(path):
@@ -97,10 +120,12 @@ def load_hosts(path):
         idx = find_column(first, IP_COLUMNS)
     if idx is None:
         # Headerless form: one host per line.
-        if re.sub(r'[_-]', '', first[0]) in HEADER_WORDS or any(c for r in records for c in map(str.strip, r[1:])):
-            raise ValueError(f"Unrecognised header or extra columns in {path}: use a hostname or ip header, "
-                             "or one host per line")
+        advice = 'add a "hostname" header line above the device list'
+        if any(c for r in records for c in map(str.strip, r[1:])):
+            raise ValueError(f"Unrecognised header or extra columns in {path}: {advice}")
         hosts = [r[0].strip() for r in records]
+        if not is_plainly_host(hosts[0], hosts[1:]):
+            raise ValueError(f"Cannot tell whether {hosts[0]!r} in {path} is a device or a column heading: {advice}")
         for index, host in enumerate(hosts, start=1):
             if not is_host(host):
                 raise ValueError(f"Entry #{index} in {path} is not a hostname or IP address: {host!r}")
@@ -180,7 +205,7 @@ def is_fex_command(cmd):
 
 def is_read_only(cmd):
     text = PLACEHOLDER.sub('placeholder', cmd)
-    if (not re.match(r'show\s', text, flags=re.IGNORECASE) or any(c in ';&<>`' or (c < ' ' and c != '\t') for c in text)
+    if (not re.match(r'show\s', text, flags=re.IGNORECASE) or any(c in ';&<>`' or not (' ' <= c <= '~' or c == '\t') for c in text)
             or any(token in text for token in ('$(', '\\n', '\\"'))):
         return False
     if '"' in text.partition('|')[0]:
@@ -206,8 +231,8 @@ def load_commands(path):
             continue
         # Explicitly keep this collector read-only: no redirection, chaining or writing filters.
         if not is_read_only(cmd):
-            raise ValueError("Only read-only 'show ...' commands with ordinary pipe filters "
-                             f"({', '.join(sorted(PIPE_FILTERS))}) are allowed: {cmd}")
+            raise ValueError("Only read-only, printable ASCII 'show ...' commands with ordinary pipe filters "
+                             f"({', '.join(sorted(PIPE_FILTERS))}) are allowed: {cmd!a}")
         commands.append(cmd)
     if not commands:
         raise ValueError(f"No show commands found in {path}")

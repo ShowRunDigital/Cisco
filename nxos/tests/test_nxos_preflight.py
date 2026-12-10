@@ -367,5 +367,140 @@ class AuthFailure(Base):
         self.assertEqual(run.summary['c.example']['status'], 'COLLECTED')
 
 
+def load_report():
+    spec = importlib.util.spec_from_file_location('nxos_report', NXOS / 'nxos_report.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class HeaderlessList(Base):
+    HEADINGS = ('ip-address', 'IPAddress', 'mgmt-ip', 'MgmtIP', 'IPv4', 'management-address', 'primary-ip',
+                'device_ip', 'switch_ip', 'IPv6', 'mgmt_ipv4', 'ip4', 'ip.address', 'mgmt.ip', 'ipv4.address')
+
+    def assert_refused_with_advice(self, inventory):
+        net = FakeNet()
+        self.setUp()
+        run = self.run_main(inventory=inventory, net=net)
+        self.assertEqual(run.code, 2, f'{inventory!r}: {run.text}')
+        self.assertEqual(net.hosts, [])
+        self.assertFalse(run.prompted)
+        self.assertIn('"hostname" header', run.text)
+
+    def test_unsupported_headings_are_never_hosts(self):
+        for heading in self.HEADINGS:
+            for rows in ('192.0.2.10\n192.0.2.11\n', 'sw1.example\nsw2.example\n', ''):
+                with self.subTest(heading=heading, rows=rows):
+                    self.assert_refused_with_advice(f'{heading}\n{rows}')
+
+    def test_numbered_heading_above_addresses(self):
+        for heading in ('Column1', 'IP1', 'address2'):
+            with self.subTest(heading=heading):
+                self.assert_refused_with_advice(f'{heading}\n192.0.2.10\n')
+
+    def test_ambiguous_first_name_is_refused(self):
+        for inventory in ('core-a\n', 'core.example.com\n', 'core-a\ncore-b\n'):
+            with self.subTest(inventory=inventory):
+                self.assert_refused_with_advice(inventory)
+
+    def test_plain_hosts_still_load(self):
+        for hosts in (['switch1', 'switch2'], ['n9k-leaf-01'], ['nexus-core1.example.com'], ['192.0.2.10'],
+                      ['2001:db8::1', 'core-a'], ['core.example.com', 'edge.example.com'], ['sw4', 'sw6']):
+            with self.subTest(hosts=hosts):
+                path = self.write('d.csv', ''.join(h + '\n' for h in hosts))
+                self.assertEqual(pre.load_hosts(path), hosts)
+
+    def test_extra_columns_are_refused(self):
+        self.assert_refused_with_advice('sw1.example,lab\nsw2.example,lab\n')
+
+
+class PrintableCommands(Base):
+    def test_control_and_non_ascii_characters_are_refused(self):
+        for char in ('\x7f', '\x9b', '\x1b', '\x00', '\xe9', '\u202e'):
+            for cmd in (f'show version{char}x', f'show run | include a{char}b'):
+                with self.subTest(cmd=ascii(cmd)):
+                    self.assertFalse(pre.is_read_only(cmd))
+
+    def test_tab_stays_allowed(self):
+        self.assertTrue(pre.is_read_only('show\tversion'))
+
+    def test_backslash_quote_is_refused(self):
+        # Balanced quoting, so only the backslash-quote rule can refuse it.
+        self.assertFalse(pre.is_read_only('show run | include "a\\"'))
+
+
+class MoreErrorText(Base):
+    def test_refusals_are_command_errors(self):
+        for text in ('Command authorization failed', 'Permission denied', 'Error : operation failed',
+                     'Error executing command'):
+            with self.subTest(text=text):
+                self.assertEqual(pre.classify('show module', text + '\n'), 'COMMAND_ERROR')
+
+    def test_missing_file_at_line_start_of_long_output(self):
+        output = 'one\ntwo\nthree\nNo such file or directory\n'
+        self.assertEqual(pre.classify('show module', output), 'COMMAND_ERROR')
+
+    def test_missing_file_inside_long_impact_output(self):
+        output = 'one\ntwo\nthree\nbootflash:x.bin: No such file or directory\n'
+        self.assertEqual(pre.classify('show install all impact nxos bootflash:x.bin', output), 'IMPACT_FAILED')
+
+
+class MoreImpactFailures(Base):
+    def test_collector_and_report_agree(self):
+        report = load_report()
+        cmd = 'show install all impact nxos bootflash:x.bin'
+        for text in ('Install has failed. Return code 0x40930011', 'Compatibility check failed'):
+            with self.subTest(text=text):
+                self.setUp()
+                net = FakeNet(outputs={cmd: f'Verifying image\nline two\nline three\n{text}\n'})
+                run = self.run_main(commands=cmd + '\n', net=net)
+                row = run.summary['sw1.example']
+                self.assertEqual((row['status'], row['impact']), ('FAILED', 'IMPACT_FAILED'))
+                result, hits = report.inspect(run.folder / 'sw1.example.txt', run.log('sw1.example.txt'), row, None)
+                self.assertEqual(result['Installer'], 'Failed')
+                self.assertIn(('BLOCKER', 'sw1.example', 'Installer', text), [h[:4] for h in hits])
+
+
+class HashedLogNames(Base):
+    def test_colliding_names_do_not_depend_on_inventory_order(self):
+        names = pre.log_names(['a/b', 'a_b'])
+        self.assertEqual(names, pre.log_names(['a_b', 'a/b']))
+        for name in names.values():
+            self.assertRegex(name, r'^a_b-[0-9a-f]{8}\.txt$')
+
+
+class ReportReviewStatuses(Base):
+    def report_for(self, commands, outputs):
+        run = self.run_main(commands=commands, net=FakeNet(outputs=outputs))
+        report = load_report()
+        log = run.folder / 'sw1.example.txt'
+        result, hits = report.inspect(log, run.log(log.name), run.summary['sw1.example'], None)
+        return report.render(run.folder, [result], hits), hits
+
+    def test_empty_and_message_results_are_listed(self):
+        page, hits = self.report_for('show module\nshow environment\nshow boot\n',
+                                     {'show module': '', 'show environment': '% Something unexpected\n'})
+        details = [h[3] for h in hits if h[0] == 'REVIEW' and h[2] == 'Collection']
+        self.assertIn('show module returned no output.', details)
+        self.assertIn('show environment returned a CLI message: % Something unexpected', details)
+        self.assertFalse([d for d in details if d.startswith('show boot')])
+        self.assertIn('show module returned no output.', page)
+
+    def test_message_on_a_focus_command_is_listed(self):
+        _, hits = self.report_for('show fex\n', {'show fex': '% Something unexpected\n'})
+        self.assertIn(('REVIEW', 'sw1.example', 'FEX',
+                       'show fex returned a CLI message: % Something unexpected'), [h[:4] for h in hits])
+
+
+class SerialUntilProven(Base):
+    def test_unreachable_first_device_does_not_release_bad_password(self):
+        hosts = [f'sw{i}.example' for i in range(8)]
+        errors = {h: NetmikoAuthenticationException('rejected') for h in hosts[1:]}
+        errors[hosts[0]] = TimeoutError('unreachable')
+        net = FakeNet(connect_errors=errors, on_connect=lambda host: time.sleep(0.05))
+        run = self.run_main(inventory=''.join(h + '\n' for h in hosts), net=net, extra=['--workers', '5'])
+        self.assertEqual(len(net.hosts), 2, run.text)
+
+
 if __name__ == '__main__':
     unittest.main()

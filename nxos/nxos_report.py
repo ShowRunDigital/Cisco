@@ -8,7 +8,7 @@ from pathlib import Path
 
 HEADER = re.compile(r"(?m)^={8,}[ \t]*\n\[(\d+)/(\d+)\]\s+(show [^\n]+)\n={8,}[ \t]*$")
 FAILED = re.compile(r"(?im)^\s*(?:\[COMMAND FAILED:|% ?(?:invalid|incomplete|ambiguous|error)|invalid command|\[COLLECTOR STATUS:\s*COMMAND_ERROR)")
-INSTALL_FAIL = re.compile(r"(?i)pre[- ]upgrade check failed|unable to verify nxos image|no such file or directory|installation (?:has )?failed|(?:not|in)compatible with (?:the )?(?:target|image)")
+INSTALL_FAIL = re.compile(r"(?i)pre[- ]upgrade check failed|unable to verify nxos image|no such file or directory|install(?:ation)? (?:has )?failed|compatibility check (?:has )?failed|(?:not|in)compatible with (?:the )?(?:target|image)")
 HASH = re.compile(r"(?i)\b[a-f0-9]{128}\b")
 LEVEL = {"BLOCKER": 0, "REVIEW": 1, "UNKNOWN": 2, "INFO": 3}
 FOCUS = {
@@ -71,7 +71,17 @@ def inspect(path, text, row, expected):
                 m[3] + (" timed out." if "ReadTimeout" in raw else " returned a command error."),
                 "Retry from a fresh session; keep long counters separate from hash and impact checks.")
             continue
+        # The collector's own review verdicts must reach the report for every command.
+        statuses = re.findall(r"(?m)^\[COLLECTOR STATUS: (\w+)\]", raw)
+        status = statuses[-1] if statuses else ""
+        if status == "REVIEW_MESSAGE":
+            message = next((s.strip() for s in body.splitlines() if s.lstrip().startswith("%")), "")
+            add("REVIEW", field or "Collection", f"{m[3]} returned a CLI message: {message}",
+                "Read the raw log and confirm the command did what was intended.")
         if field is None:
+            if status == "REVIEW_EMPTY":
+                add("REVIEW", "Collection", f"{m[3]} returned no output.",
+                    "Confirm that no output is expected, or repeat the command.")
             continue
         if not body:
             result[field] = "No output"
