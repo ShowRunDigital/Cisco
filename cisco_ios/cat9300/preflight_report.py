@@ -245,12 +245,26 @@ def get_version_table(version_output):
 # listed in the report but do not change the status.
 
 # A log message that arrived while a command was running,
-# with any date and time in front of it. It can start in the
-# middle of a line, so only the message is removed.
+# with any stamp in front of it. It can start in the middle
+# of a line, so only the message is removed.
+#
+# Every repeat is limited or starts only at the first digit
+# of a number, so a long line is searched in linear time.
+# Except before a month, a sequence number has six or more
+# digits, so the 2 of "flash-2:" is not taken for one.
 SYSLOG = re.compile(
-    r"(?:(?:\d+: *)?[*.]?"
+    r"(?:"
+    # Month and day, with an optional sequence number.
+    r"(?:(?<!\d)\d+: *)?[*.]?"
     r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
-    r" +\d{1,2} +(?:\d{4} +)?\d\d:\d\d:\d\d[^%]*)?"
+    r" +\d{1,2} +(?:\d{4} +)?\d\d:\d\d:\d\d[^%]{0,40}"
+    # ISO date, uptime of 00:12:34 or uptime of 1w2d.
+    r"|(?:(?<!\d)\d{6,}: *)?[*.]?(?:"
+    r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[^%]{0,40}"
+    r"|(?:\d\d:\d\d:\d\d(?:\.\d+)?|\d{1,2}[ywd]\d{1,2}[wdh]): *)"
+    # A sequence number only.
+    r"|(?<!\d)\d{6,}: *"
+    r")?"
     r"%[A-Z0-9_]+-\d-[A-Z0-9_]+:.*"
 )
 

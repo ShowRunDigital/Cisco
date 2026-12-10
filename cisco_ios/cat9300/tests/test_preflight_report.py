@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -521,6 +522,19 @@ def changed(text, old, new, count=-1):
     return text.replace(old, new, count)
 
 
+# Log stamps that do not start with a month name.
+OTHER_STAMPS = (
+    "00:12:34: ",
+    "*00:12:34.123: ",
+    "1w2d: ",
+    "3d04h: ",
+    "000123: ",
+    "000123: 00:12:34: ",
+    "2026-12-10T08:00:00.000Z: ",
+    "000123: 2026-12-10 08:00:00 UTC: ",
+)
+
+
 class InstallSummaryTests(ReportCase):
     MESSAGE = "%SYS-5-CONFIG_I: Configured from console"
 
@@ -641,6 +655,14 @@ class InstallSummaryTests(ReportCase):
         )
         row = self.row_for(show_install_summary=text)
         self.assertEqual(row["Basic Status"], "ON TARGET", row)
+
+    def test_whole_log_line_with_any_stamp_is_ignored(self):
+        healthy = fixture("SYNTHETIC_show_install_summary_committed.txt")
+        for stamp in OTHER_STAMPS:
+            with self.subTest(stamp=stamp):
+                text = f"{healthy}\n{stamp}{self.MESSAGE}\n"
+                row = self.row_for(show_install_summary=text)
+                self.assertEqual(row["Basic Status"], "ON TARGET", row)
 
 
 class BootTests(ReportCase):
@@ -839,6 +861,38 @@ class FreeSpaceTests(ReportCase):
         text += f"   11353980928     999999999      disk     rw   fla{message}\n"
         row = self.row_for(show_file_systems=text)
         self.assertReview(row, "Free flash space not readable")
+
+    def test_row_cut_before_its_name_by_any_stamp_is_review(self):
+        healthy = fixture("show_file_systems_9300_stack.txt")
+        for stamp in OTHER_STAMPS:
+            with self.subTest(stamp=stamp):
+                text = (
+                    f"{healthy}   11353980928     999999999      disk     rw"
+                    f"   fla{stamp}%SYS-5-CONFIG_I: Configured\n"
+                )
+                row = self.row_for(show_file_systems=text)
+                self.assertReview(row, "Free flash space not readable")
+
+    def test_name_just_before_any_stamp_is_kept(self):
+        for stamp in OTHER_STAMPS:
+            with self.subTest(stamp=stamp):
+                got = self.files(
+                    "flash-2: stby-flash:",
+                    f"flash-2:{stamp}%SYS-5-CONFIG_I: Configured",
+                )
+                self.assertEqual(got["Basic Status"], "ON TARGET", got)
+
+    def test_long_lines_do_not_stall_the_log_message_search(self):
+        healthy = fixture("show_file_systems_9300_stack.txt")
+        for label, line in (
+            ("digits", "1" * 100_000),
+            ("stamps", "Dec 1 00:00:00 " * 20_000),
+        ):
+            with self.subTest(label=label):
+                start = time.monotonic()
+                row = self.row_for(show_file_systems=f"{healthy}{line}\n")
+                self.assertLess(time.monotonic() - start, 5)
+                self.assertEqual(row["Basic Status"], "ON TARGET", row)
 
     def test_unreadable_file_systems_are_review(self):
         healthy = fixture("show_file_systems_9300_stack.txt")
