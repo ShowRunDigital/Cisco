@@ -417,9 +417,11 @@ def compare_members(before, after, findings, notes):
 
 
 def compare_platform_state(number, old, new, findings, notes):
+    # A state that is no longer shown cannot be compared,
+    # whatever it was before.
     if new is None:
-        if old == "Ready":
-            findings.append(f"show platform: switch {number} state: Ready -> not shown")
+        if old is not None:
+            findings.append(f"show platform: switch {number} state: {old} -> not shown")
     elif new != "Ready" and new != old:
         findings.append(
             f"show platform: switch {number} state: {old or 'not shown'} -> {new}"

@@ -225,6 +225,36 @@ class Regressions(CompareCase):
         )
         self.assert_review("show platform: switch 2 lost", after=after)
 
+    def test_platform_model_changed(self):
+        after = changed(
+            "show platform",
+            "C9300-48P             SER00000009",
+            "C9300-48T             SER00000009",
+        )
+        self.assert_review(
+            "show platform: switch 2: C9300-48P SER00000009 -> C9300-48T SER00000009",
+            after=after,
+        )
+
+    def test_interface_half_up_gets_worse(self):
+        for old in ("up                    down", "down                  up"):
+            with self.subTest(before=old):
+                before = changed(
+                    "show ip interface brief",
+                    "unset  up                    up",
+                    "unset  " + old,
+                    previous(),
+                )
+                after = changed(
+                    "show ip interface brief",
+                    "unset  up                    up",
+                    "unset  down                  down",
+                )
+                was = "/".join(old.split())
+                self.assert_review(
+                    f"Interface GigabitEthernet1/0/1: {was} -> down/down", before, after
+                )
+
     def test_platform_serial_changed(self):
         after = changed("show platform", "SER00000009", "SER00000099")
         self.assert_review("show platform: switch 2", after=after)
@@ -426,6 +456,13 @@ class RunOrder(CompareCase):
         other.mkdir(parents=True)
         self.assert_refused(self.before, other, "must be older")
 
+    def test_link_name_does_not_set_the_order(self):
+        # The link's own name is older than both runs; the folder
+        # it points to is the after run.
+        link = self.root / "outputs" / "20261130_080000"
+        link.symlink_to(self.after, target_is_directory=True)
+        self.assert_refused(link, self.before, "must be older")
+
     def test_same_folder_in_another_letter_case(self):
         other = self.root / "OUTPUTS" / BEFORE
         # Only a file system that ignores case finds this folder.
@@ -446,11 +483,64 @@ class NoUpgrade(CompareCase):
         )
         self.assert_review("Version not higher", before=before)
 
+    def test_lowest_member_after_counts(self):
+        after = healthy()
+        after["show version"] = fixture("SYNTHETIC_show_version_mixed_versions.txt")
+        self.assert_review(
+            "Version not higher after: 17.12.4 -> 17.12.4 and 17.15.6", after=after
+        )
+
+
+def release(padded, plain):
+    """Healthy sections on another release, as 17.09.04 and 17.9.4."""
+    sections = healthy()
+    for command in ("show version", "show platform"):
+        for new, old in (("17.15.06", padded), ("17.15.6", plain)):
+            sections[command] = sections[command].replace(new, old)
+    return sections
+
+
+class VersionOrder(CompareCase):
+    def test_numbers_compare_as_numbers(self):
+        row = self.assert_clean(
+            release("17.09.04", "17.9.4"), release("17.12.04", "17.12.4")
+        )
+        self.assertIn("Version changed: 17.9.4 -> 17.12.4", row["Notes"])
+
+    def test_downgrade_with_fewer_digits(self):
+        self.assert_review(
+            "Version not higher after: 17.12.4 -> 17.9.4",
+            release("17.12.04", "17.12.4"),
+            release("17.09.04", "17.9.4"),
+        )
+
+    def test_rebuild_letter_is_higher(self):
+        self.assert_clean(healthy(), release("17.15.06a", "17.15.6a"))
+
+    def test_rebuild_letter_removed_is_not_higher(self):
+        self.assert_review(
+            "Version not higher after: 17.15.6a -> 17.15.6",
+            release("17.15.06a", "17.15.6a"),
+            healthy(),
+        )
+
 
 class BootMode(CompareCase):
     def test_install_to_bundle(self):
         after = changed("show version", "INSTALL", "BUNDLE")
         self.assert_review("Boot mode switch 2: INSTALL -> BUNDLE", after=after)
+
+    def test_new_member_in_bundle(self):
+        after = changed(
+            "show version",
+            "     2 41    C9300-24P          17.15.06          CAT9K_IOSXE           INSTALL",
+            "     2 41    C9300-24P          17.15.06          CAT9K_IOSXE           INSTALL\n"
+            "     3 41    C9300-24P          17.15.06          CAT9K_IOSXE           BUNDLE",
+        )
+        after["show switch"] += (
+            "\n 3       Member   0000.5e00.5311     1      V02     Ready\n"
+        )
+        self.assert_review("Boot mode switch 3: absent -> BUNDLE", after=after)
 
     def test_bundle_in_both_runs_is_noted(self):
         before = changed("show version", "INSTALL", "BUNDLE", previous())
@@ -532,6 +622,24 @@ class PlatformVersion(CompareCase):
                     **{side: sections},
                 )
 
+    def test_sw_ver_is_checked_against_its_own_member(self):
+        after = healthy()
+        after["show version"] = fixture("SYNTHETIC_show_version_mixed_versions.txt")
+        # Switch 1 runs 17.15.6 and switch 2 17.12.4; show platform
+        # swaps them, so each Sw Ver is in the stack but not its own.
+        after = changed(
+            "show platform",
+            "V03           17.15.6\n 2",
+            "V03           17.12.4\n 2",
+            after,
+        )
+        _, row = self.compare(after=after)
+        for number, shown in (("1", "17.12.4"), ("2", "17.15.6")):
+            self.assertIn(
+                f"after: show platform: switch {number} Sw Ver {shown} does not match",
+                row["Findings"],
+            )
+
 
 class PlatformState(CompareCase):
     def runs(self, old, new):
@@ -558,6 +666,17 @@ class PlatformState(CompareCase):
             after,
         )
 
+    def test_state_table_gone_after_a_state_that_was_not_ready(self):
+        after = healthy()
+        after["show platform"] = "\n".join(
+            with_state(healthy(), "Ready")["show platform"].splitlines()[:3]
+        )
+        self.assert_review(
+            "show platform: switch 1 state: Initializing -> not shown",
+            with_state(previous(), "Initializing"),
+            after,
+        )
+
     def test_not_ready_in_both_runs_is_noted(self):
         row = self.assert_clean(*self.runs("Initializing", "Initializing"))
         self.assertIn("1 (Initializing)", row["Notes"])
@@ -576,6 +695,7 @@ class PlatformState(CompareCase):
         for label, output in (
             ("no state rows", "\n".join(lines[:-1])),
             ("no state header", "\n".join(lines[:4])),
+            ("no rows in either table", "\n".join(lines[:2] + lines[3:8])),
             ("another switch", complete.replace("*1 ", "*2 ")),
             ("extra line", complete + "\n--More--"),
             ("other columns", complete.replace("Priority      State", "State")),
@@ -612,6 +732,16 @@ class OtherRules(CompareCase):
             "PID: C9300-24T         , VID: V03  , SN: SER00000010\n"
         )
         self.assert_review("after: show inventory: not readable", after=after)
+
+    def test_parser_given_no_output(self):
+        # get_section never passes empty output on; each parser
+        # still refuses it on its own.
+        for command, parser in compare_runs.PARSERS.items():
+            with (
+                self.subTest(command=command),
+                self.assertRaises(compare_runs.Unreadable),
+            ):
+                parser(" \n")
 
     def test_byte_order_mark(self):
         for folder, sections in ((self.before, previous()), (self.after, healthy())):
