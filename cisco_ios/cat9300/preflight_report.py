@@ -244,8 +244,15 @@ def get_version_table(version_output):
 # numbers. Anything it cannot read is an issue. Notes are
 # listed in the report but do not change the status.
 
-# A log message that arrived while a command was running.
-SYSLOG = re.compile(r"%[A-Z0-9_]+-\d-[A-Z0-9_]+:")
+# A log message that arrived while a command was running,
+# with any date and time in front of it. It can start in the
+# middle of a line, so only the message is removed.
+SYSLOG = re.compile(
+    r"(?:(?:\d+: *)?[*.]?"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r" +\d{1,2} +(?:\d{4} +)?\d\d:\d\d:\d\d[^%]*)?"
+    r"%[A-Z0-9_]+-\d-[A-Z0-9_]+:.*"
+)
 
 # "show install summary" lines, with single spaces.
 INSTALL_GROUP = re.compile(
@@ -269,9 +276,9 @@ def check_install(output, numbers):
     known = True
 
     for line in output.splitlines():
-        line = " ".join(line.split())
+        line = " ".join(SYSLOG.sub("", line).split())
 
-        if INSTALL_FILLER.fullmatch(line) or SYSLOG.search(line):
+        if INSTALL_FILLER.fullmatch(line):
             continue
 
         group = INSTALL_GROUP.fullmatch(line)
@@ -424,9 +431,20 @@ def check_boot(output, numbers):
         if readable:
             issues += check_boot_lines(lines, "", "the active switch")
 
-        if any(line.startswith("Standby ") for line in lines):
+        standby = any(line.startswith("Standby ") for line in lines)
+
+        if standby:
             issues += check_boot_lines(
                 lines, "Standby ", "the standby switch"
+            )
+
+        # Other members have no lines here, so cannot be seen.
+        covered = 2 if standby else 1
+
+        if readable and len(numbers) > covered:
+            issues.append(
+                f"show boot covers only {covered} of "
+                f"{len(numbers)} stack members"
             )
 
     if wrapped or not readable:
@@ -449,10 +467,16 @@ def check_free_space(output, numbers):
     issues = []
 
     for line in output.splitlines():
+        line, cut = SYSLOG.subn("", line)
+
+        # A disk row cut off before any name cannot be placed.
         if (
-            not re.search(r"(?<![\w-])" + FLASH_NAME, line)
-            or SYSLOG.search(line)
+            cut and ":" not in line
+            and re.match(r"\*?\s*\d+\s+\d+\s+disk\b", line.strip())
         ):
+            readable = False
+
+        if not re.search(r"(?<![\w-])" + FLASH_NAME, line):
             continue
 
         row = re.fullmatch(
