@@ -16,10 +16,16 @@ CiscoTestAutomation/genieparser
     https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowBoot/cli/equal/golden_output_cat9300_output.txt
   show_install_summary.txt
     https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowInstallSummary/cli/equal/golden_output_5_output.txt
+  show_file_systems_9300_stack.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowFileSystems/cli/equal/golden_output_output.txt
   show_inventory_c9300.txt
     https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/cat9k/c9300/tests/ShowInventory/cli/equal/golden_output_2_output.txt
+  show_platform_c9300_state.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowPlatform/cli/equal/golden_output_5_output.txt
 
 networktocode/ntc-templates
+  show_file_systems_single.txt
+    https://raw.githubusercontent.com/networktocode/ntc-templates/master/tests/cisco_ios/show_file_systems/show_file_systems.raw
   show_switch_healthy.txt
     https://raw.githubusercontent.com/networktocode/ntc-templates/master/tests/cisco_ios/show_switch_detail/cisco_ios_show_switch_01.raw
   show_redundancy.txt
