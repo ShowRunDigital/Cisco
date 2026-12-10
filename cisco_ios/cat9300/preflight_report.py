@@ -5,8 +5,10 @@
 # ==================================================
 
 import csv
+import ipaddress
 import os
 import re
+import sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -59,20 +61,59 @@ inventory = None
 # Line numbers of rows that have no hostname.
 blank_lines = []
 
+# The rows that use each ip.
+same_address = {}
+
+
+def address_key(ip):
+    """One spelling for each address, to find repeats."""
+
+    try:
+        return str(ipaddress.ip_address(ip.strip()))
+    except ValueError:
+        return ip.strip().rstrip(".").casefold()
+
+
 if inventory_file.is_file():
-    with inventory_file.open(
-        newline="", encoding="utf-8-sig"
-    ) as f:
-        reader = csv.DictReader(f)
-        inventory = []
+    try:
+        with inventory_file.open(
+            newline="", encoding="utf-8-sig"
+        ) as f:
+            # strict=True makes an unclosed quote an error.
+            reader = csv.DictReader(f, strict=True)
+            inventory = []
 
-        for row in reader:
-            name = row.get("hostname") or ""
+            for row in reader:
+                values = [*row.values(), *row.get(None, [])]
 
-            if name.strip():
-                inventory.append(name)
-            else:
-                blank_lines.append(reader.line_num)
+                # Such a value has swallowed other rows.
+                if any(
+                    "\n" in v or "\r" in v
+                    for v in values
+                    if isinstance(v, str)
+                ):
+                    sys.exit(
+                        f"ERROR: devices.csv line {reader.line_num}: "
+                        "a value spans lines; look for an "
+                        "unclosed quote."
+                    )
+
+                name = row.get("hostname") or ""
+
+                if name.strip():
+                    inventory.append(name)
+                    label = name
+                else:
+                    blank_lines.append(reader.line_num)
+                    label = f"(blank hostname, line {reader.line_num})"
+
+                address = address_key(row.get("ip") or "")
+
+                if address:
+                    same_address.setdefault(address, []).append(label)
+
+    except csv.Error as error:
+        sys.exit(f"ERROR: cannot read devices.csv: {error}")
 
 # Same rules as the collector: skip blanks and # lines.
 commands_file = BASE / "commands.txt"
@@ -82,7 +123,7 @@ if commands_file.is_file():
     commands = [
         line.strip()
         for line in commands_file.read_text(
-            encoding="utf-8-sig"
+            encoding="utf-8-sig", errors="replace"
         ).splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
@@ -345,6 +386,20 @@ for hostname in hostnames:
 
         if file:
             status = "REVIEW"
+
+    # Only one switch answers at an ip, so rows that share
+    # one cannot all have been contacted.
+    for names in same_address.values():
+        if hostname in names and len(names) > 1:
+            issues.append(
+                "devices.csv rows share one ip: " +
+                ", ".join(names)
+            )
+
+            if file:
+                status = "REVIEW"
+
+            break
 
     rows.append({
         "Hostname": hostname,

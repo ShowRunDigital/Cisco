@@ -299,6 +299,237 @@ class CollectorTests(unittest.TestCase):
         (run,) = (base / "outputs").iterdir()
         self.assertEqual([p.name for p in run.iterdir()], ["SW-GOOD.txt"])
 
+    # ---- Show forms that write a file
+
+    def assertEachCommandRefused(self, *commands):
+        for command in commands:
+            with self.subTest(command=command):
+                base = self.with_commands("show version", command)
+                self.assertRefused(base, "commands.txt line 2")
+
+    def assertCommandsRun(self, *commands):
+        base = self.with_commands(*commands)
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        (run,) = (base / "outputs").iterdir()
+        text = (run / "SW-GOOD.txt").read_text(encoding="utf-8")
+        for command in commands:
+            self.assertIn(f"COMMAND: {command}\n", text)
+
+    def test_show_that_writes_a_file_is_refused(self):
+        self.assertEachCommandRefused(
+            "show tac-pac",
+            "show tac-pac pac.tar",
+            "show TAC-P",
+            "show platform software trace message to-file",
+            "show logging TO-FILE trace.txt",
+            "show logging to-f trace.txt",
+            "show tech-support file bootflash:tech.txt",
+            "show tech-support FLASH:tech.txt",
+            "show tech-support ftp://host.example/tech.txt",
+            "show tech-support crashinfo:tech.txt | include Version",
+            "show flash:",
+        )
+
+    def test_colons_that_are_not_file_systems_are_allowed(self):
+        self.assertCommandsRun(
+            "show boot",
+            "show install summary",
+            "show tacacs",
+            "show ipv6 route fe80::1",
+            "show ipv6 route FD00:db8::/32",
+            "show bgp vpnv4 unicast rd 65000:1",
+            "show boot | include flash:",
+        )
+
+    # ---- Pipe filters
+
+    def test_regex_alternation_in_a_pattern_is_allowed(self):
+        self.assertCommandsRun(
+            "show logging | include UPDOWN|ERR",
+            "show interfaces status | exclude disabled|notconnect",
+            "show running-config | begin interface|router",
+            "show running-config | section router|line",
+            "show interfaces | include line protocol|Internet address",
+            "show interfaces status | include Gi|Te",
+            "show logging | include UPDOWN|ERR|DUPLEX",
+        )
+
+    def test_pipe_that_could_write_or_is_ambiguous_is_refused(self):
+        self.assertEachCommandRefused(
+            "show logging | include a|redirect flash:x",
+            "show logging | include a|redirect",
+            "show logging | include a|tee flash:x",
+            "show logging | include a|append flash:x",
+            "show logging | include a|vsh",
+            "show logging | include a|r flash:x",
+            "show logging | include a|te copy.txt",
+            "show logging | include a|b|tee copy.txt",
+            "show logging | include a |ERR",
+            "show logging | include a| ERR",
+            "show logging | include a |e",
+            "show logging | include a| b",
+            "show logging | include a|",
+            "show logging | include a||b",
+            "show logging | include|ERR",
+            "show logging | count a|b",
+        )
+
+    def test_abbreviated_filters_are_allowed(self):
+        self.assertCommandsRun(
+            "show version | i Version",
+            "show version | inc Version",
+            "show version | e Version",
+            "show version | ex Version",
+            "show running-config | b interface",
+            "show running-config | sec router",
+            "show ip interface brief | c up",
+            "show logging | inc UPDOWN|ERR",
+        )
+
+    def test_question_mark_is_refused(self):
+        self.assertEachCommandRefused(
+            "show ?",
+            "show version ?",
+            "show running-config | include colou?r",
+        )
+
+    # ---- Reading commands.txt
+
+    def test_commands_txt_without_a_command_is_refused(self):
+        for text in ("", "\n\n", "# only a comment\n   # another\n"):
+            for args in ([], ["--dry-run"]):
+                with self.subTest(text=text, args=args):
+                    base = self.setup_folder()
+                    (base / "commands.txt").write_text(text, encoding="utf-8")
+                    self.assertRefused(base, "commands.txt", "no commands", args=args)
+
+    def test_non_utf8_byte_in_a_comment_does_not_stop_the_run(self):
+        base = self.setup_folder()
+        (base / "commands.txt").write_bytes(b"# caf\xe9\nshow version\n")
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+
+    def test_non_utf8_byte_in_a_command_is_refused(self):
+        base = self.setup_folder()
+        (base / "commands.txt").write_bytes(b"show caf\xe9\n")
+        self.assertRefused(base, "commands.txt line 1")
+
+    # ---- devices.csv rows
+
+    def assertEachInventoryRefused(self, cases):
+        for label, (text, word) in cases.items():
+            with self.subTest(label=label):
+                self.assertRefused(self.with_devices(text), "devices.csv", word)
+
+    def test_rows_with_the_same_ip_are_refused(self):
+        def two(first, second):
+            return HEADER + f"SW-1,{first},cisco_ios\nSW-2,{second},cisco_ios\n"
+
+        self.assertEachInventoryRefused(
+            {
+                "same": (two(GOOD_IP, GOOD_IP), "line 3: same ip"),
+                "spaces": (two(GOOD_IP, f" {GOOD_IP} "), "same ip"),
+                "ipv6": (two("2001:db8::1", "2001:DB8:0::1"), "same ip"),
+                "name": (two("host.example", "HOST.example."), "same ip"),
+            }
+        )
+
+    def test_unclosed_quote_is_refused(self):
+        header = "hostname,ip,device_type,note\n"
+        first = f"SW-1,{GOOD_IP},cisco_ios,"
+        second = f"SW-2,{BAD_IP},cisco_ios,"
+        self.assertEachInventoryRefused(
+            {
+                "never closed": (
+                    header + f'{first}"x\n{second}y\n',
+                    "unexpected end of data",
+                ),
+                "closed on a later row": (
+                    header + f'{first}"x\n{second}y"\n',
+                    "unclosed quote",
+                ),
+                "in the header": (
+                    f'hostname,ip,device_type,"x\n{first}\n',
+                    "unexpected end of data",
+                ),
+            }
+        )
+
+    def test_surplus_fields_are_refused(self):
+        self.assertEachInventoryRefused(
+            {
+                "extra value": (
+                    HEADER + f"SW-1,{GOOD_IP},cisco_ios,extra\n",
+                    "line 2: more fields",
+                ),
+                "trailing comma": (
+                    HEADER + f"SW-1,{GOOD_IP},cisco_ios,\n",
+                    "more fields",
+                ),
+            }
+        )
+
+    def test_over_long_and_reserved_hostnames_are_refused(self):
+        def one(name):
+            return HEADER + f"{name},{GOOD_IP},cisco_ios\n"
+
+        cases = {"long": (one("S" * 64), "longer than 63")}
+        for name in (
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "nul",
+            "COM1",
+            "com9",
+            "LPT1",
+            "COM\u00b9",
+            "CONIN$",
+            "conout$",
+            "NUL.example",
+            "CON .a",
+        ):
+            cases[name] = (one(name), "reserved by Windows")
+        self.assertEachInventoryRefused(cases)
+
+    def test_names_close_to_the_limits_are_allowed(self):
+        names = ["S" * 63, "CONSOLE-1", "SW-CON", "COM10"]
+        rows = "".join(
+            f"{name},192.0.2.{20 + number},cisco_xe\n"
+            for number, name in enumerate(names)
+        )
+        base = self.with_devices(HEADER + rows)
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        self.assertEqual(self.connect.call_count, len(names))
+
+    def test_other_device_types_are_refused(self):
+        self.assertEachInventoryRefused(
+            {
+                kind: (HEADER + f"SW-1,{GOOD_IP},{kind}\n", "line 2: device_type")
+                for kind in (
+                    "cisco_nxos",
+                    "cisco_ios_telnet",
+                    "linux",
+                    "CISCO_IOS",
+                    " cisco_ios",
+                    "autodetect",
+                )
+            }
+        )
+
+    def test_non_printable_hostname_is_refused(self):
+        self.assertEachInventoryRefused(
+            {
+                repr(name): (
+                    HEADER + f"{name},{GOOD_IP},cisco_ios\n",
+                    "not allowed in a file name",
+                )
+                for name in ("SW\x1b1", "SW\t1", "SW\u200b1", "SW\x7f")
+            }
+        )
+
     # ---- Arguments and dry run
 
     def test_dry_run_connects_to_nothing_and_writes_nothing(self):

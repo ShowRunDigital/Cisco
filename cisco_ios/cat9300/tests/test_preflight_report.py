@@ -80,7 +80,10 @@ class ReportCase(unittest.TestCase):
 
     def inventory(self, *hostnames):
         lines = ["hostname,ip,device_type"]
-        lines += [f"{name},192.0.2.10,cisco_ios" for name in hostnames]
+        lines += [
+            f"{name},192.0.2.{10 + number},cisco_ios"
+            for number, name in enumerate(hostnames)
+        ]
         (self.base / "devices.csv").write_text(
             "\n".join(lines) + "\n", encoding="utf-8"
         )
@@ -243,6 +246,67 @@ class BlankHostnameTests(ReportCase):
     def test_indented_comment_in_commands_txt_is_not_a_command(self):
         with (self.base / "commands.txt").open("a", encoding="utf-8") as f:
             f.write("\n   # indented comment\n")
+        row = self.row_for()
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+
+
+class SharedAddressTests(ReportCase):
+    def devices(self, text):
+        (self.base / "devices.csv").write_text(
+            "hostname,ip,device_type\n" + text, encoding="utf-8"
+        )
+
+    def test_rows_with_the_same_ip_never_pass(self):
+        for first, second in (
+            ("192.0.2.10", " 192.0.2.10 "),
+            ("2001:db8::1", "2001:DB8:0::1"),
+            ("host.example", "HOST.example."),
+        ):
+            with self.subTest(first=first):
+                self.devices(
+                    f"SW-1,{first},cisco_ios\n"
+                    f"SW-2,{second},cisco_ios\n"
+                    "SW-3,192.0.2.30,cisco_ios\n"
+                )
+                for name in ("SW-1", "SW-2", "SW-3"):
+                    self.collect(name)
+                rows = self.report()
+                self.assertReview(rows["SW-1"], "share one ip: SW-1, SW-2")
+                self.assertReview(rows["SW-2"], "share one ip: SW-1, SW-2")
+                self.assertEqual(rows["SW-3"]["Basic Status"], "ON TARGET", rows)
+
+    def test_ip_shared_with_an_uncollected_row_never_passes(self):
+        for other in ("SW-2", ""):
+            with self.subTest(other=other):
+                self.devices(
+                    f"SW-1,192.0.2.10,cisco_ios\n{other},192.0.2.10,cisco_ios\n"
+                )
+                self.collect("SW-1")
+                self.assertReview(self.report()["SW-1"], "share one ip")
+
+
+class UnreadableInputTests(ReportCase):
+    def test_unclosed_quote_is_an_error_and_leaves_no_report(self):
+        header = "hostname,ip,device_type,note\n"
+        first = "SW-1,192.0.2.10,cisco_ios,"
+        second = "SW-2,192.0.2.11,cisco_ios,"
+        for label, text, word in (
+            ("never closed", f'{first}"x\n{second}y\n', "unexpected end of data"),
+            ("closed later", f'{first}"x\n{second}y"\n', "unclosed quote"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(self.row_for()["Basic Status"], "ON TARGET")
+                (self.base / "devices.csv").write_text(header + text, encoding="utf-8")
+                done = self.run_report()
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn("ERROR: ", done.stderr)
+                self.assertIn(word, done.stderr)
+                summary = self.base / "outputs" / "preflight_summary.csv"
+                self.assertFalse(summary.exists())
+
+    def test_non_utf8_byte_in_a_comment_does_not_stop_the_report(self):
+        with (self.base / "commands.txt").open("ab") as f:
+            f.write(b"\n# caf\xe9\n")
         row = self.row_for()
         self.assertEqual(row["Basic Status"], "ON TARGET", row)
 
