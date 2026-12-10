@@ -22,6 +22,13 @@ SOURCE = Path(__file__).resolve().parent.parent
 # Fake devices are told apart by their documentation address.
 GOOD_IP = "192.0.2.11"
 BAD_IP = "192.0.2.12"
+LAST_IP = "192.0.2.13"
+
+HEADER = "hostname,ip,device_type\n"
+
+
+class FakeAuthError(Exception):
+    """Stands in for netmiko.NetmikoAuthenticationException."""
 
 
 class FakeConnection:
@@ -56,20 +63,38 @@ class CollectorTests(unittest.TestCase):
         )
         return base
 
-    def collect(self, base, fail_on=OSError):
+    def collect(self, base, fail_on=OSError, args=(), reject_login=()):
+        def connect(**kw):
+            if kw["host"] in reject_login:
+                raise FakeAuthError("authentication failed")
+            return FakeConnection(fail_on, **kw)
+
         netmiko = types.ModuleType("netmiko")
-        netmiko.ConnectHandler = lambda **kw: FakeConnection(fail_on, **kw)
+        netmiko.ConnectHandler = self.connect = mock.Mock(side_effect=connect)
+        netmiko.NetmikoAuthenticationException = FakeAuthError
         self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
+        self.exit_code = 0
+        script = str(base / "upgrade_preflight.py")
         with (
             mock.patch.dict(sys.modules, {"netmiko": netmiko}),
-            mock.patch("builtins.input", return_value="user"),
-            mock.patch("getpass.getpass", return_value="not-a-secret"),
+            mock.patch.object(sys, "argv", [script, *args]),
+            mock.patch("builtins.input", return_value="user") as self.input,
+            mock.patch("getpass.getpass", return_value="not-a-secret") as self.getpass,
             contextlib.redirect_stdout(self.stdout),
+            contextlib.redirect_stderr(self.stderr),
         ):
             try:
-                runpy.run_path(str(base / "upgrade_preflight.py"))
+                runpy.run_path(script)
             except KeyboardInterrupt:
                 pass
+            except SystemExit as stop:
+                # sys.exit("message") exits 1 and prints the message.
+                if isinstance(stop.code, str):
+                    self.stderr.write(stop.code)
+                    self.exit_code = 1
+                else:
+                    self.exit_code = stop.code or 0
 
     def run_collector(self, fail_on=OSError):
         base = self.setup_folder()
@@ -130,6 +155,219 @@ class CollectorTests(unittest.TestCase):
         for command in commands:
             self.assertIn(f"COMMAND: {command}\n", text)
             self.assertIn(f"output of {command}\n", text)
+
+    # ---- Helpers for the checks below
+
+    def snapshot(self, base):
+        return {
+            str(path.relative_to(base)): path.read_bytes() if path.is_file() else None
+            for path in sorted(base.rglob("*"))
+        }
+
+    def assertRefused(self, base, *words, args=()):
+        """Exit 1 with a message, before any prompt, connection or write."""
+        before = self.snapshot(base)
+        self.collect(base, args=args)
+        self.assertEqual(self.exit_code, 1, self.stderr.getvalue())
+        for word in words:
+            self.assertIn(word, self.stderr.getvalue())
+        self.connect.assert_not_called()
+        self.input.assert_not_called()
+        self.getpass.assert_not_called()
+        self.assertEqual(self.snapshot(base), before)
+
+    def with_commands(self, *lines):
+        base = self.setup_folder()
+        (base / "commands.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return base
+
+    def with_devices(self, text, encoding="utf-8"):
+        base = self.setup_folder()
+        (base / "devices.csv").write_text(text, encoding=encoding)
+        return base
+
+    def three_devices(self):
+        return self.with_devices(
+            HEADER
+            + f"SW-GOOD,{GOOD_IP},cisco_ios\n"
+            + f"SW-BAD,{BAD_IP},cisco_ios\n"
+            + f"SW-LAST,{LAST_IP},cisco_ios\n"
+        )
+
+    # ---- commands.txt
+
+    def test_command_that_is_not_a_read_only_show_is_refused(self):
+        for command in (
+            "reload",
+            "configure terminal",
+            "write memory",
+            "clear counters",
+            "sh version",
+            "showtech",
+            "show",
+            "show version ; reload",
+            "show version & reload",
+            "show version && reload",
+            "show version > flash:copy.txt",
+            "show version >> flash:copy.txt",
+            "show version < flash:input.txt",
+            "show version | redirect flash:copy.txt",
+            "show version|redirect flash:copy.txt",
+            "show version | tee flash:copy.txt",
+            "show version | append flash:copy.txt",
+            "show version | vsh",
+            "show version | format",
+            "show version | r flash:copy.txt",
+            "show version | include IOS | redirect flash:copy.txt",
+            "show version |",
+            "show version\x1breload",
+        ):
+            with self.subTest(command=command):
+                base = self.with_commands("show version", command)
+                self.assertRefused(base, "commands.txt line 2")
+
+    def test_ordinary_pipe_filters_are_allowed(self):
+        commands = [
+            "show version | include Version",
+            "show interfaces status | exclude notconnect",
+            "show running-config | begin interface",
+            "show running-config | section router",
+            "show ip interface brief | count up",
+            "show running-config | section interface | include description",
+        ]
+        base = self.with_commands(*commands)
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        (run,) = (base / "outputs").iterdir()
+        text = (run / "SW-GOOD.txt").read_text(encoding="utf-8")
+        for command in commands:
+            self.assertIn(f"COMMAND: {command}\n", text)
+
+    def test_indented_comment_and_byte_order_mark_are_not_commands(self):
+        base = self.setup_folder()
+        (base / "commands.txt").write_text(
+            "# heading\n   # indented ; reload\n\n  show version  \n",
+            encoding="utf-8-sig",
+        )
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        (run,) = (base / "outputs").iterdir()
+        text = (run / "SW-GOOD.txt").read_text(encoding="utf-8")
+        self.assertEqual(text.count("COMMAND: "), 1)
+        self.assertIn("COMMAND: show version\n", text)
+
+    # ---- devices.csv
+
+    def test_bad_devices_csv_is_refused(self):
+        row = f"SW-1,{GOOD_IP},cisco_ios\n"
+        cases = {
+            "empty file": ("", "column"),
+            "no rows": (HEADER, "no devices"),
+            "missing column": (f"hostname,ip\nSW-1,{GOOD_IP}\n", "device_type"),
+            "blank hostname": (HEADER + row + f",{BAD_IP},cisco_ios\n", "line 3"),
+            "spaces hostname": (HEADER + f"  ,{BAD_IP},cisco_ios\n", "line 2"),
+            "blank ip": (HEADER + "SW-1,,cisco_ios\n", "blank ip"),
+            "short row": (HEADER + "SW-1\n", "blank ip"),
+            "duplicate": (HEADER + row + row, "duplicate"),
+            "duplicate by case": (
+                HEADER + row + f"sw-1,{BAD_IP},cisco_ios\n",
+                "duplicate",
+            ),
+        }
+        for name in ("../SW-1", "a/b", "a\\b", "C:SW", "..", ".", "SW*", "SW?"):
+            cases[f"path {name}"] = (
+                HEADER + f"{name},{GOOD_IP},cisco_ios\n",
+                "not allowed in a file name",
+            )
+        for label, (text, word) in cases.items():
+            with self.subTest(label=label):
+                self.assertRefused(self.with_devices(text), "devices.csv", word)
+
+    def test_missing_input_file_is_refused(self):
+        for name in ("devices.csv", "commands.txt"):
+            with self.subTest(name=name):
+                base = self.setup_folder()
+                (base / name).unlink()
+                self.assertRefused(base, name)
+
+    def test_devices_csv_with_byte_order_mark_is_read(self):
+        base = self.with_devices(
+            HEADER + f"SW-GOOD,{GOOD_IP},cisco_ios\n", encoding="utf-8-sig"
+        )
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        (run,) = (base / "outputs").iterdir()
+        self.assertEqual([p.name for p in run.iterdir()], ["SW-GOOD.txt"])
+
+    # ---- Arguments and dry run
+
+    def test_dry_run_connects_to_nothing_and_writes_nothing(self):
+        base = self.setup_folder()
+        before = self.snapshot(base)
+        self.collect(base, args=["--dry-run"])
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        self.connect.assert_not_called()
+        self.input.assert_not_called()
+        self.getpass.assert_not_called()
+        self.assertEqual(self.snapshot(base), before)
+        self.assertFalse((base / "outputs").exists())
+        listed = self.stdout.getvalue()
+        for word in ("SW-GOOD", GOOD_IP, "SW-BAD", BAD_IP, "show switch"):
+            self.assertIn(word, listed)
+
+    def test_dry_run_still_validates(self):
+        base = self.with_commands("reload")
+        self.assertRefused(base, "commands.txt line 1", args=["--dry-run"])
+
+    def test_unknown_argument_exits_2_with_no_side_effect(self):
+        base = self.setup_folder()
+        before = self.snapshot(base)
+        self.collect(base, args=["--dryrun"])
+        self.assertEqual(self.exit_code, 2)
+        self.connect.assert_not_called()
+        self.getpass.assert_not_called()
+        self.assertEqual(self.snapshot(base), before)
+
+    # ---- Failures and the end summary
+
+    def test_authentication_failure_stops_the_run(self):
+        base = self.three_devices()
+        self.collect(base, fail_on=None, reject_login={BAD_IP})
+        self.assertEqual(
+            [call.kwargs["host"] for call in self.connect.call_args_list],
+            [GOOD_IP, BAD_IP],
+        )
+        self.assertEqual(self.exit_code, 1)
+        out = self.stdout.getvalue()
+        self.assertIn("Succeeded (1): SW-GOOD\n", out)
+        self.assertIn("Failed (1): SW-BAD\n", out)
+        self.assertIn("Not attempted (1): SW-LAST\n", out)
+        self.assertNotIn("Collection complete", out)
+
+    def test_authentication_failure_on_the_last_device_exits_1(self):
+        base = self.setup_folder()
+        self.collect(base, fail_on=None, reject_login={BAD_IP})
+        self.assertEqual(self.exit_code, 1)
+        self.assertIn("Not attempted (0): none\n", self.stdout.getvalue())
+
+    def test_other_failure_continues_and_exits_1(self):
+        base = self.three_devices()
+        self.collect(base)
+        self.assertEqual(self.connect.call_count, 3)
+        self.assertEqual(self.exit_code, 1)
+        out = self.stdout.getvalue()
+        self.assertIn("Succeeded (2): SW-GOOD, SW-LAST\n", out)
+        self.assertIn("Failed (1): SW-BAD\n", out)
+        self.assertIn("Not attempted (0): none\n", out)
+
+    def test_every_device_succeeding_exits_0(self):
+        base = self.setup_folder()
+        self.collect(base, fail_on=None)
+        self.assertEqual(self.exit_code, 0, self.stderr.getvalue())
+        out = self.stdout.getvalue()
+        self.assertIn("Succeeded (2): SW-GOOD, SW-BAD\n", out)
+        self.assertIn("Failed (0): none\n", out)
+        self.assertIn("Collection complete", out)
 
 
 if __name__ == "__main__":

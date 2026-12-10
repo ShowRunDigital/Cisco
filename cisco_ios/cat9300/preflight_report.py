@@ -56,15 +56,23 @@ collected = (
 inventory_file = BASE / "devices.csv"
 inventory = None
 
+# Line numbers of rows that have no hostname.
+blank_lines = []
+
 if inventory_file.is_file():
     with inventory_file.open(
         newline="", encoding="utf-8-sig"
     ) as f:
-        inventory = [
-            row["hostname"]
-            for row in csv.DictReader(f)
-            if row.get("hostname")
-        ]
+        reader = csv.DictReader(f)
+        inventory = []
+
+        for row in reader:
+            name = row.get("hostname") or ""
+
+            if name.strip():
+                inventory.append(name)
+            else:
+                blank_lines.append(reader.line_num)
 
 # Same rules as the collector: skip blanks and # lines.
 commands_file = BASE / "commands.txt"
@@ -76,7 +84,7 @@ if commands_file.is_file():
         for line in commands_file.read_text(
             encoding="utf-8-sig"
         ).splitlines()
-        if line.strip() and not line.startswith("#")
+        if line.strip() and not line.strip().startswith("#")
     ]
 
 # ---- Extract collected command output
@@ -346,6 +354,19 @@ for hostname in hostnames:
         "Basic Status": status,
         "Findings": "; ".join(issues),
         "Source File": str(file) if file else ""
+    })
+
+# A row without a hostname cannot be collected. It is still
+# listed, so a switch is not silently left out.
+for line in blank_lines:
+    rows.append({
+        "Hostname": f"(blank hostname, line {line})",
+        "IOS-XE Version": "Unknown",
+        "Stack Members": "Unknown",
+        "Boot Mode": "Unknown",
+        "Basic Status": "NOT COLLECTED",
+        "Findings": f"Blank hostname in devices.csv line {line}",
+        "Source File": ""
     })
 
 # ---- Save the report as a CSV

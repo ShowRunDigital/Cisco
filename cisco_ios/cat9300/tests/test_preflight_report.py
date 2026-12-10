@@ -214,6 +214,39 @@ class SharedFileTests(ReportCase):
             self.assertIn("share one output file: SW-1, sw-1", row["Findings"])
 
 
+class BlankHostnameTests(ReportCase):
+    def test_blank_hostname_row_is_listed_and_does_not_pass(self):
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                self.inventory("SW-1", blank)
+                self.collect("SW-1")
+                self.report()
+                self.assertEqual(
+                    [(row["Hostname"], row["Basic Status"]) for row in self.rows],
+                    [
+                        ("SW-1", "ON TARGET"),
+                        ("(blank hostname, line 3)", "NOT COLLECTED"),
+                    ],
+                )
+                self.assertIn("Blank hostname", self.rows[1]["Findings"])
+                self.assertIn("(blank hostname, line 3)", self.stdout)
+                self.assertIn("Not collected: 1", self.stdout)
+
+    def test_file_named_with_spaces_does_not_pass(self):
+        self.inventory("   ")
+        self.collect("   ")
+        self.report()
+        self.assertEqual(len(self.rows), 2, self.rows)
+        for row in self.rows:
+            self.assertNotIn(row["Basic Status"], ("ON TARGET", "BASIC PASS"))
+
+    def test_indented_comment_in_commands_txt_is_not_a_command(self):
+        with (self.base / "commands.txt").open("a", encoding="utf-8") as f:
+            f.write("\n   # indented comment\n")
+        row = self.row_for()
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+
+
 class StaleReportTests(ReportCase):
     def passing_report(self):
         self.assertEqual(self.row_for()["Basic Status"], "ON TARGET")
