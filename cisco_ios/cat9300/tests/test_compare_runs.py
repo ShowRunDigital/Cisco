@@ -460,7 +460,11 @@ class RunOrder(CompareCase):
         # The link's own name is older than both runs; the folder
         # it points to is the after run.
         link = self.root / "outputs" / "20261130_080000"
-        link.symlink_to(self.after, target_is_directory=True)
+        try:
+            link.symlink_to(self.after, target_is_directory=True)
+        except (OSError, NotImplementedError) as problem:
+            # Windows needs a privilege or Developer Mode for links.
+            self.skipTest(f"cannot create a link here: {problem}")
         self.assert_refused(link, self.before, "must be older")
 
     def test_same_folder_in_another_letter_case(self):
@@ -522,6 +526,19 @@ class VersionOrder(CompareCase):
             "Version not higher after: 17.15.6a -> 17.15.6",
             release("17.15.06a", "17.15.6a"),
             healthy(),
+        )
+
+    def test_later_rebuild_letter_is_higher(self):
+        row = self.assert_clean(
+            release("17.12.06a", "17.12.6a"), release("17.12.06b", "17.12.6b")
+        )
+        self.assertIn("Version changed: 17.12.6a -> 17.12.6b", row["Notes"])
+
+    def test_earlier_rebuild_letter_is_not_higher(self):
+        self.assert_review(
+            "Version not higher after: 17.12.6b -> 17.12.6a",
+            release("17.12.06b", "17.12.6b"),
+            release("17.12.06a", "17.12.6a"),
         )
 
 
