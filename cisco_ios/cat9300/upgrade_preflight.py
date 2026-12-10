@@ -28,6 +28,12 @@ import csv
 # Allows password entry without displaying it on screen.
 import getpass
 
+# Renames a finished output file into place.
+import os
+
+# Waits for a new timestamp when a run folder is taken.
+import time
+
 # Provides tools for working with Windows file paths.
 from pathlib import Path
 
@@ -45,18 +51,29 @@ from netmiko import ConnectHandler
 # Example: C:\NetworkAutomation
 BASE = Path(__file__).resolve().parent
 
-# Generate a timestamp for this execution.
-# Example: 20261118_083000
-timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-# Create a unique directory for this collection run.
-# Example: C:\NetworkAutomation\outputs\20261118_083000
-OUTPUT = BASE / "outputs" / timestamp
-
-# Create the output directory if it doesn't already exist.
-# parents=True creates any missing parent folders.
+# Create the outputs directory that holds every run.
 # exist_ok=True prevents errors if the folder exists.
-OUTPUT.mkdir(parents=True, exist_ok=True)
+(BASE / "outputs").mkdir(parents=True, exist_ok=True)
+
+# Create a new directory for this collection run.
+# Example: C:\NetworkAutomation\outputs\20261118_083000
+#
+# A run folder is never shared. Otherwise a device that fails
+# now would keep the file an earlier run saved for it.
+while True:
+
+    # Generate a timestamp for this execution.
+    # Example: 20261118_083000
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    OUTPUT = BASE / "outputs" / timestamp
+
+    try:
+        OUTPUT.mkdir()
+        break
+
+    # Another run took this second, so wait for the next one.
+    except FileExistsError:
+        time.sleep(1)
 
 # ------------------------------------------------------------
 # SECTION 3: LOAD THE SWITCH INVENTORY
@@ -174,51 +191,64 @@ for device in devices:
 
             output_file = OUTPUT / f"{hostname}.txt"
 
-            # Open the output file for writing.
+            # Write to a temporary name first. The report only
+            # reads *.txt, so an unfinished file is never read.
+            partial_file = OUTPUT / f"{hostname}.partial"
+
+            # Open the temporary file for writing.
             #
             # "w" creates a new file or overwrites an
             # existing file with the same name.
             #
             # UTF-8 supports a wide range of characters.
-            with open(output_file, "w", encoding="utf-8") as f:
+            try:
+                with open(partial_file, "w", encoding="utf-8") as f:
 
-                # --------------------------------------------
-                # SECTION 9: EXECUTE COMMANDS
-                # --------------------------------------------
+                    # --------------------------------------------
+                    # SECTION 9: EXECUTE COMMANDS
+                    # --------------------------------------------
 
-                # Loop through every command in commands.txt.
-                for command in commands:
+                    # Loop through every command in commands.txt.
+                    for command in commands:
 
-                    # Show command progress in the console.
-                    print(f"Running: {command}")
+                        # Show command progress in the console.
+                        print(f"Running: {command}")
 
-                    # Execute the command over the SSH session.
-                    #
-                    # send_command() automatically handles
-                    # Cisco CLI prompts and reads the output.
-                    #
-                    # read_timeout=90 allows up to 90 seconds
-                    # to finish reading a command's response.
-                    result = connection.send_command(
-                        command,
-                        read_timeout=90
-                    )
+                        # Execute the command over the SSH session.
+                        #
+                        # send_command() automatically handles
+                        # Cisco CLI prompts and reads the output.
+                        #
+                        # read_timeout=90 allows up to 90 seconds
+                        # to finish reading a command's response.
+                        result = connection.send_command(
+                            command,
+                            read_timeout=90
+                        )
 
-                    # ----------------------------------------
-                    # SECTION 10: WRITE COMMAND OUTPUT
-                    # ----------------------------------------
+                        # ----------------------------------------
+                        # SECTION 10: WRITE COMMAND OUTPUT
+                        # ----------------------------------------
 
-                    # Add separators for readability.
-                    f.write(f"\n{'=' * 60}\n")
+                        # Add separators for readability.
+                        f.write(f"\n{'=' * 60}\n")
 
-                    # Identify the command being executed.
-                    f.write(f"COMMAND: {command}\n")
+                        # Identify the command being executed.
+                        f.write(f"COMMAND: {command}\n")
 
-                    # Add another separator.
-                    f.write(f"{'=' * 60}\n")
+                        # Add another separator.
+                        f.write(f"{'=' * 60}\n")
 
-                    # Save the command output to the file.
-                    f.write(result + "\n")
+                        # Save the command output to the file.
+                        f.write(result + "\n")
+
+                # Every command succeeded, so give the file
+                # its real name.
+                os.replace(partial_file, output_file)
+
+            # If anything failed, remove the unfinished file.
+            finally:
+                partial_file.unlink(missing_ok=True)
 
             # Inform the operator that the file was saved.
             print(f"Saved: {output_file}")

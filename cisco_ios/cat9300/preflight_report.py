@@ -5,6 +5,7 @@
 # ==================================================
 
 import csv
+import os
 import re
 from pathlib import Path
 
@@ -14,43 +15,91 @@ REPORT = OUTPUT / "preflight_summary.csv"
 
 TARGET_VERSION = "17.15.6"
 
-# ---- Find the latest collection for each switch
+# Remove the last report first. If this run fails, no old
+# result is left behind to be read as current.
+REPORT.unlink(missing_ok=True)
 
-latest_files = {}
+# Text the CLI prints when it rejects a command.
+# A hyphen after the first word is a syslog message
+# (%FACILITY-SEVERITY-NAME), which is not an error here.
+CLI_ERROR = re.compile(
+    r"(?im)^\s*(?:%%?(?:\s+\S|(?:Invalid|Incomplete|Ambiguous|"
+    r"Unknown|Error|Authorization|Command\s+rejected|"
+    r"Non-recognized)(?![\w-]))|Command authorization failed)"
+)
 
-for file in OUTPUT.rglob("*.txt"):
+# The heading the collector writes above each command.
+HEADING = r"^={60}\nCOMMAND:[ \t]*"
+HEADING_END = r"[ \t]*\n={60}$"
 
-    # Supports hostname + timestamp filenames.
-    hostname = re.sub(
-        r"_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}(?:-\d{2})?$",
-        "",
-        file.stem
-    )
+# ---- Find the latest collection run
 
-    if (hostname not in latest_files or
-            file.stat().st_mtime >
-            latest_files[hostname].stat().st_mtime):
-        latest_files[hostname] = file
+# The collector names each run folder YYYYMMDD_HHMMSS,
+# so sorting by name is sorting by time.
+runs = sorted(
+    folder for folder in OUTPUT.glob("*")
+    if folder.is_dir() and
+    re.fullmatch(r"\d{8}_\d{6}", folder.name)
+)
+
+run = runs[-1] if runs else None
+
+collected = (
+    {file.stem: file for file in run.glob("*.txt")}
+    if run else {}
+)
+
+# ---- Load the switch and command lists
+
+# Without devices.csv we cannot tell which switches
+# are missing, so nothing is allowed to pass.
+inventory_file = BASE / "devices.csv"
+inventory = None
+
+if inventory_file.is_file():
+    with inventory_file.open(
+        newline="", encoding="utf-8-sig"
+    ) as f:
+        inventory = [
+            row["hostname"]
+            for row in csv.DictReader(f)
+            if row.get("hostname")
+        ]
+
+# Same rules as the collector: skip blanks and # lines.
+commands_file = BASE / "commands.txt"
+commands = []
+
+if commands_file.is_file():
+    commands = [
+        line.strip()
+        for line in commands_file.read_text(
+            encoding="utf-8-sig"
+        ).splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
 
 # ---- Extract collected command output
 
+# Returns None when the command is not in the file.
 def get_command(text, command):
     pattern = (
-        r"(?im)^COMMAND:\s*" +
+        r"(?im)" + HEADING +
         re.escape(command) +
-        r"\s*$"
+        HEADING_END
     )
 
     match = re.search(pattern, text)
 
     if not match:
-        return ""
+        return None
 
     remainder = text[match.end():]
 
-    # Stop at the next command heading.
+    # Stop at the next command heading. A line of output
+    # that starts with "Command:" is not a heading.
     next_command = re.search(
-        r"(?im)^COMMAND:\s*",
+        r"(?im)" + HEADING + r".*" + HEADING_END,
         remainder
     )
 
@@ -59,18 +108,86 @@ def get_command(text, command):
 
     return remainder
 
-# ---- Analyze the collected information
+# ---- Read versions, stack rows and the version table
 
-rows = []
+# 17.15.06 and 17.15.6 are the same version.
+# Returns None when the text is not a version we can read.
+def parse_version(version):
+    match = re.fullmatch(
+        r"(\d+)\.(\d+)\.(\d+)([A-Za-z]?)", version
+    )
 
-for hostname, file in sorted(latest_files.items()):
+    if not match:
+        return None
 
+    *numbers, suffix = match.groups()
+
+    return (*map(int, numbers), suffix.lower())
+
+# Every numbered line in "show switch" is a stack member.
+# A row we cannot read is never counted as Ready.
+def get_members(switch_output):
+    members = []
+
+    for number, rest in re.findall(
+        r"(?m)^[ \t]*\*?[ \t]*(\d+)[ \t]+(.*)$",
+        switch_output
+    ):
+        # Role, MAC, priority, optional H/W version, state.
+        match = re.match(
+            r"\S+\s+(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}"
+            r"\s+\d+\s+(?:[VP]?\d[\w.]*\s+)?(.*)",
+            rest
+        )
+
+        state = match.group(1).strip() if match else ""
+
+        members.append((int(number), state or "unreadable"))
+
+    return members
+
+# Rows of the member table at the end of "show version".
+# A row we cannot read is returned as None.
+def get_version_table(version_output):
+    header = re.search(
+        r"(?m)^Switch\s+Ports\s+Model\s+SW Version.*\n"
+        r"[- \t]+\n",
+        version_output
+    )
+
+    if not header:
+        return []
+
+    table = []
+
+    for line in version_output[header.end():].splitlines():
+
+        # A blank line ends the table.
+        if not line.strip():
+            break
+
+        match = re.match(
+            r"\s*\*?\s*(\d+)\s+\d+\s+\S+\s+(\S+)\s+"
+            r"\S+\s+(INSTALL|BUNDLE)\s*$",
+            line
+        )
+
+        table.append(
+            (int(match[1]), match[2], match[3])
+            if match else None
+        )
+
+    return table
+
+# ---- Analyze one collected file
+
+def analyze(file):
     text = file.read_text(
         encoding="utf-8", errors="replace"
     )
 
-    version_output = get_command(text, "show version")
-    switch_output = get_command(text, "show switch")
+    version_output = get_command(text, "show version") or ""
+    switch_output = get_command(text, "show switch") or ""
 
     # Find IOS-XE version.
     version_match = re.search(
@@ -85,35 +202,28 @@ for hostname, file in sorted(latest_files.items()):
     )
 
     # Find switch stack rows.
-    members = re.findall(
-        r"(?im)^\s*\*?\s*\d+\s+"
-        r"(?:Active|Standby|Member)\b[^\r\n]*",
-        switch_output
-    )
+    members = get_members(switch_output)
 
-    ready = sum(
-        1 for member in members
-        if re.search(r"\bReady\s*$", member, re.I)
-    )
-
-    member_count = len(members)
+    not_ready = [
+        f"{number} ({state})"
+        for number, state in members
+        if state != "Ready"
+    ]
 
     stack_status = (
-        f"{ready}/{member_count} Ready"
+        f"{len(members) - len(not_ready)}/{len(members)} Ready"
         if members else "Unknown"
     )
 
     # Read INSTALL / BUNDLE from show version.
-    modes = re.findall(
-        r"(?im)^\s*\*?\s*\d+\s+\d+\s+"
-        r"C9\S+\s+\S+\s+\S+\s+(INSTALL|BUNDLE)\b",
-        version_output
-    )
+    table = get_version_table(version_output)
+    rows_read = [row for row in table if row]
+    modes = {row[2] for row in rows_read}
 
-    if not modes:
+    if not table or len(rows_read) != len(table):
         mode = "Unknown"
-    elif len(set(m.upper() for m in modes)) == 1:
-        mode = modes[0].upper()
+    elif len(modes) == 1:
+        mode = modes.pop()
     else:
         mode = "Mixed"
 
@@ -121,23 +231,112 @@ for hostname, file in sorted(latest_files.items()):
     # Missing or unhealthy information requires review.
     issues = []
 
+    if not commands:
+        issues.append("commands.txt not found or empty")
+
+    for command in commands:
+        result = get_command(text, command)
+
+        if result is None:
+            issues.append(f"Command missing: '{command}'")
+        elif not result.strip():
+            issues.append(f"No output from '{command}'")
+        elif CLI_ERROR.search(result):
+            issues.append(f"CLI error in '{command}'")
+
+    # The header version and every table row must be
+    # readable and be the same version.
+    found = [row[1] for row in rows_read]
+
     if version == "Unknown":
         issues.append("Version unknown")
+    else:
+        found.append(version)
+
+    parsed = {parse_version(v) for v in found}
+
+    if None in parsed:
+        issues.append("Version not readable")
+    elif len(parsed) > 1:
+        issues.append("Stack members run different versions")
 
     if not members:
         issues.append("Stack state unknown")
-    elif ready != member_count:
-        issues.append("Stack member not Ready")
+    elif not_ready:
+        issues.append(
+            "Stack member not Ready: " + ", ".join(not_ready)
+        )
+
+    # One version table row for each stack member.
+    if members and table and (
+        sorted(row[0] for row in rows_read) !=
+        sorted(number for number, _ in members)
+    ):
+        issues.append(
+            "Version table does not match show switch"
+        )
 
     if mode != "INSTALL":
         issues.append("Install mode not verified")
 
     if issues:
         status = "REVIEW"
-    elif version == TARGET_VERSION:
+    elif parse_version(version) == parse_version(TARGET_VERSION):
         status = "ON TARGET"
     else:
         status = "BASIC PASS"
+
+    return version, stack_status, mode, status, issues
+
+# ---- Build one row for each switch
+
+# Every row in devices.csv is listed, followed by any
+# collected file that devices.csv does not name.
+hostnames = list(inventory or [])
+hostnames += sorted(set(collected) - set(hostnames))
+
+# Rows whose names differ at most in case write the same
+# file, so that file cannot vouch for any of them.
+same_file = {}
+
+for name in inventory or []:
+    same_file.setdefault(name.casefold(), []).append(name)
+
+rows = []
+
+for hostname in hostnames:
+
+    file = collected.get(hostname)
+
+    if file:
+        version, stack_status, mode, status, issues = (
+            analyze(file)
+        )
+
+        if inventory is None:
+            issues.append("devices.csv not found")
+            status = "REVIEW"
+        elif hostname not in inventory:
+            issues.append("Not listed in devices.csv")
+            status = "REVIEW"
+    else:
+        version = stack_status = mode = "Unknown"
+        status = "NOT COLLECTED"
+        issues = [
+            f"No file in run {run.name}"
+            if run else "No collection run found"
+        ]
+
+    sharing = same_file.get(hostname.casefold(), [])
+
+    if hostname in (inventory or []) and len(sharing) > 1:
+        issues.append(
+            "devices.csv rows share one output file: " +
+            ", ".join(sharing)
+        )
+
+        if file:
+            status = "REVIEW"
 
     rows.append({
         "Hostname": hostname,
@@ -146,36 +345,55 @@ for hostname, file in sorted(latest_files.items()):
         "Boot Mode": mode,
         "Basic Status": status,
         "Findings": "; ".join(issues),
-        "Source File": str(file)
+        "Source File": str(file) if file else ""
     })
 
 # ---- Save the report as a CSV
 
-with REPORT.open(
-    "w", newline="", encoding="utf-8-sig"
-) as f:
+OUTPUT.mkdir(parents=True, exist_ok=True)
 
-    fields = [
-        "Hostname",
-        "IOS-XE Version",
-        "Stack Members",
-        "Boot Mode",
-        "Basic Status",
-        "Findings",
-        "Source File"
-    ]
+# Write to a temporary name first, so a failed write never
+# leaves part of a report behind.
+partial = REPORT.with_suffix(".partial")
 
-    writer = csv.DictWriter(
-        f, fieldnames=fields
-    )
+try:
+    with partial.open(
+        "w", newline="", encoding="utf-8-sig"
+    ) as f:
 
-    writer.writeheader()
-    writer.writerows(rows)
+        fields = [
+            "Hostname",
+            "IOS-XE Version",
+            "Stack Members",
+            "Boot Mode",
+            "Basic Status",
+            "Findings",
+            "Source File"
+        ]
+
+        writer = csv.DictWriter(
+            f, fieldnames=fields
+        )
+
+        writer.writeheader()
+        writer.writerows(rows)
+
+    os.replace(partial, REPORT)
+
+finally:
+    partial.unlink(missing_ok=True)
 
 # ---- Display a quick summary
 
 print("\nCISCO UPGRADE PREFLIGHT SUMMARY")
 print("=" * 45)
+print(f"Collection run: {run.name if run else 'none found'}")
+
+if inventory is None:
+    print(
+        "WARNING: devices.csv not found. Missing switches "
+        "cannot be listed, so nothing can pass."
+    )
 
 for row in rows:
     print(
@@ -186,5 +404,11 @@ for row in rows:
         f"{row['Basic Status']}"
     )
 
-print(f"\nDevices analyzed: {len(rows)}")
+not_collected = sum(
+    1 for row in rows
+    if row["Basic Status"] == "NOT COLLECTED"
+)
+
+print(f"\nDevices analyzed: {len(rows) - not_collected}")
+print(f"Not collected: {not_collected}")
 print(f"Report saved: {REPORT}")
