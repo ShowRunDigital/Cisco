@@ -1,0 +1,9 @@
+# Cisco IOS-XE Upgrade Preflight
+show version
+show inventory
+show switch
+show boot
+show install summary
+show redundancy
+show platform
+show ip interface brief
