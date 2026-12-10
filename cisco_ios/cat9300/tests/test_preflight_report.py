@@ -546,16 +546,16 @@ class InstallSummaryTests(ReportCase):
         self.assertReview(got, "No committed image for switch 2")
 
     def test_inactive_row_beside_committed_is_a_note(self):
-        got = self.summary(
-            "IMG   C", "IMG   I    17.12.04.0.1\nIMG   C"
-        )
+        got = self.summary("IMG   C", "IMG   I    17.12.04.0.1\nIMG   C")
         self.assertEqual(got["Basic Status"], "ON TARGET", got)
         self.assertIn("Note: inactive package", got["Findings"])
 
     def test_auto_abort_timer_must_be_inactive(self):
         for timer in (
-            "Auto abort timer: active on install_activate, "
-            "time before rollback - 01:49:42",
+            (
+                "Auto abort timer: active on install_activate, "
+                "time before rollback - 01:49:42"
+            ),
             "Auto abort timer: unknown",
             "",
         ):
@@ -687,8 +687,10 @@ class BootTests(ReportCase):
     def test_unreadable_show_boot_is_review(self):
         for text in (
             "BOOT path-list      : flash:c2960.bin\nManual Boot         : no\n",
-            "Current Boot Variables:\nBOOT variable = flash:packages.conf;\n"
-            "Manual Boot = no\n",
+            (
+                "Current Boot Variables:\nBOOT variable = flash:packages.conf;\n"
+                "Manual Boot = no\n"
+            ),
         ):
             with self.subTest(text=text):
                 row = self.row_for(show_boot=text)
