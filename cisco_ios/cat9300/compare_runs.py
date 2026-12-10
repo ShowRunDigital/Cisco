@@ -14,6 +14,10 @@
 # unclosed quote, a name or value that spans lines, or
 # more fields than columns.
 #
+# A line break is refused in every column, free text such
+# as notes too, although the collector accepts it. This
+# is intended: such a value can hide rows.
+#
 # Exit codes:
 #   0  nothing worse only in what was checked
 #   1  something needs review
@@ -567,8 +571,10 @@ def read_devices(file):
     try:
         with file.open(newline="", encoding="utf-8-sig") as f:
             # strict=True makes a quote that never closes an error.
-            reader = csv.DictReader(f, strict=True)
-            columns = reader.fieldnames or []
+            # Raw rows, because a dict drops all but the last
+            # value of a repeated column name.
+            reader = csv.reader(f, strict=True)
+            columns = next(reader, [])
 
             # Such a name or value has swallowed other rows.
             if any("\n" in name or "\r" in name for name in columns):
@@ -579,20 +585,26 @@ def read_devices(file):
             if columns and missing:
                 raise csv.Error(f"missing column(s): {', '.join(missing)}")
 
-            for row in reader:
+            for cells in reader:
+                if not cells:
+                    continue
+
                 where = f"line {reader.line_num}:"
-                # DictReader keeps extra values in a list under None.
-                values = [*row.values(), *row.get(None, [])]
 
-                if any("\n" in v or "\r" in v for v in values if isinstance(v, str)):
-                    raise csv.Error(f"{where} a value spans lines")
+                if any("\n" in cell or "\r" in cell for cell in cells):
+                    raise csv.Error(
+                        f"{where} a value spans lines. This is refused in every "
+                        "column, free text too, although the collector accepts "
+                        "it, because it can hide rows. Put the value on one line."
+                    )
 
-                if None in row:
+                if len(cells) > len(columns):
                     raise csv.Error(f"{where} more fields than the header has columns")
 
-                devices.append(
-                    (reader.line_num, row["hostname"] or "", row["ip"] or "")
-                )
+                # A short row has blanks in its last columns.
+                cells += [""] * (len(columns) - len(cells))
+                row = dict(zip(columns, cells))
+                devices.append((reader.line_num, row["hostname"], row["ip"]))
 
     except csv.Error as error:
         raise csv.Error(f"cannot read devices.csv: {error}") from error
@@ -602,10 +614,25 @@ def read_devices(file):
 
 # One spelling for each address, to find repeats.
 def address_key(ip):
+    text = ip.strip()
+
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+
+    # 192.0.002.10 is 192.0.2.10. ipaddress refuses the zeros.
+    text = re.sub(
+        r"(?<![^:])(?:\d{1,3}\.){3}\d{1,3}$",
+        lambda match: ".".join(str(int(n)) for n in match[0].split(".")),
+        text.rstrip("."),
+    )
+
     try:
-        return str(ipaddress.ip_address(ip.strip()))
+        address = ipaddress.ip_address(text)
     except ValueError:
-        return ip.strip().rstrip(".").casefold()
+        return text.casefold()
+
+    # ::ffff:192.0.2.10 reaches the same switch as 192.0.2.10.
+    return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 def blank_label(line):
@@ -643,9 +670,11 @@ def compare_folders(before, after, devices):
     hostnames = list(dict.fromkeys(inventory))
     hostnames += sorted((set(old) | set(new)) - set(hostnames))
 
-    # Names that differ at most in case, or in spaces around
-    # them, are one switch to the collector. Its file cannot
-    # vouch for any of them.
+    # Names that differ only in case can be one output file,
+    # which cannot vouch for any of them. The collector keeps
+    # surrounding spaces in the file name, so such names get
+    # separate files. They are flagged too, as a likely
+    # repeat of one switch.
     same_file = {}
 
     for name in inventory:

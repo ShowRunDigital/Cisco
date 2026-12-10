@@ -908,6 +908,28 @@ class InventoryRules(CompareCase):
             HEADER + f'{SWITCH},192.0.2.10,cisco_ios,"a\nb"\n', "a value spans lines"
         )
 
+    def test_line_break_under_a_repeated_column_name(self):
+        # A dict keeps only the last value of a repeated name.
+        self.only_first()
+        hidden = f'"a\n{OTHER},192.0.2.11,x"'
+        for header, row in (
+            ("hostname,ip,notes,notes\n", f"{SWITCH},192.0.2.10,{hidden},b\n"),
+            ("hostname,ip,device_type,,\n", f"{SWITCH},192.0.2.10,x,{hidden},\n"),
+            ("hostname,ip,hostname\n", f"{hidden},192.0.2.10,{SWITCH}\n"),
+        ):
+            with self.subTest(header=header):
+                self.assert_rejected(header + row, "a value spans lines")
+
+    def test_line_break_in_free_text_says_why_it_is_refused(self):
+        self.only_first()
+        self.assert_rejected(
+            "hostname,ip,device_type,notes\n"
+            f'{SWITCH},192.0.2.10,cisco_ios,"Floor 1\nrack 2"\n',
+            "line 3: a value spans lines. This is refused in every column, free "
+            "text too, although the collector accepts it, because it can hide "
+            "rows. Put the value on one line.",
+        )
+
     def test_line_break_in_a_column_name(self):
         self.only_first()
         for end in ("\n", "\r"):
@@ -959,6 +981,12 @@ class InventoryRules(CompareCase):
             ("192.0.2.10", " 192.0.2.10 "),
             ("2001:db8::1", "2001:DB8:0:0:0:0:0:1"),
             ("host.example", "HOST.example."),
+            ("192.0.2.10", "192.0.002.10"),
+            ("192.0.2.10", "192.000.002.010."),
+            ("192.0.2.10", "::ffff:192.0.2.10"),
+            ("192.0.2.10", "::FFFF:c000:20a"),
+            ("192.0.2.10", "[::ffff:192.0.002.10]"),
+            ("2001:db8::1", "[2001:db8::1]"),
         ):
             with self.subTest(second=second):
                 found = self.findings(
@@ -975,6 +1003,22 @@ class InventoryRules(CompareCase):
         shared = f"rows share one ip: {SWITCH}, (blank hostname, line 3)"
         self.assertIn(shared, found[SWITCH])
         self.assertIn(shared, found["(blank hostname, line 3)"])
+
+    def test_different_addresses_are_not_one_shared_ip(self):
+        for first, second in (
+            ("192.0.2.10", "192.0.2.100"),
+            ("192.0.2.1", "::192.0.2.1"),
+            ("sw010.example", "sw10.example"),
+            ("sw-010.0.0.1", "sw-10.0.0.1"),
+        ):
+            with self.subTest(second=second):
+                self.inventory(
+                    HEADER
+                    + f"{SWITCH},{first},cisco_ios\n"
+                    + f"{OTHER},{second},cisco_ios\n"
+                )
+                code, out, err = self.run_main()
+                self.assertEqual((code, err), (0, ""), out)
 
     def test_blank_ips_are_not_one_shared_ip(self):
         self.inventory(HEADER + f"{SWITCH},,cisco_ios\n{OTHER},,cisco_ios\n")
