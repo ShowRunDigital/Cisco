@@ -17,6 +17,9 @@ REPORT = OUTPUT / "preflight_summary.csv"
 
 TARGET_VERSION = "17.15.6"
 
+# Least free space on each flash: 1 GB.
+MIN_FREE_BYTES = 1_000_000_000
+
 # Remove the last report first. If this run fails, no old
 # result is left behind to be read as current.
 REPORT.unlink(missing_ok=True)
@@ -82,6 +85,13 @@ if inventory_file.is_file():
             # strict=True makes an unclosed quote an error.
             reader = csv.DictReader(f, strict=True)
             inventory = []
+
+            # Such a name has swallowed switch rows.
+            if any("\n" in n or "\r" in n for n in reader.fieldnames or []):
+                sys.exit(
+                    "ERROR: devices.csv: a column name spans lines; "
+                    "look for an unclosed quote."
+                )
 
             for row in reader:
                 values = [*row.values(), *row.get(None, [])]
@@ -228,6 +238,308 @@ def get_version_table(version_output):
 
     return table
 
+# ---- Check that boot and install state are ready
+
+# Each check takes the command output and the stack member
+# numbers. Anything it cannot read is an issue. Notes are
+# listed in the report but do not change the status.
+
+# A log message that arrived while a command was running,
+# with any stamp in front of it. It can start in the middle
+# of a line, so only the message is removed.
+#
+# Every repeat is limited or starts only at the first digit
+# of a number, so a long line is searched in linear time.
+# Except before a month, a sequence number has six or more
+# digits, so the 2 of "flash-2:" is not taken for one.
+SYSLOG = re.compile(
+    r"(?:"
+    # Month and day, with an optional sequence number.
+    r"(?:(?<!\d)\d+: *)?[*.]?"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r" +\d{1,2} +(?:\d{4} +)?\d\d:\d\d:\d\d[^%]{0,40}"
+    # ISO date, uptime of 00:12:34 or uptime of 1w2d.
+    r"|(?:(?<!\d)\d{6,}: *)?[*.]?(?:"
+    r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[^%]{0,40}"
+    r"|(?:\d\d:\d\d:\d\d(?:\.\d+)?|\d{1,2}[ywd]\d{1,2}[wdh]): *)"
+    # A sequence number only.
+    r"|(?<!\d)\d{6,}: *"
+    r")?"
+    r"%[A-Z0-9_]+-\d-[A-Z0-9_]+:.*"
+)
+
+# "show install summary" lines, with single spaces.
+INSTALL_GROUP = re.compile(
+    r"\[ Switch((?: \d+)+) \] Installed Package\(s\) Information:"
+)
+INSTALL_COLUMNS = "Type St Filename/Version"
+INSTALL_ROW = re.compile(r"([A-Z]+) ([IUCD]) \S+")
+
+# Lines that say nothing about the packages: blank, rules,
+# the legend, the command echo and the prompt.
+INSTALL_FILLER = re.compile(
+    r"-*|State \(St\): I - Inactive, U - Activated & Uncommitted,|"
+    r"C - Activated & Committed, D - Deactivated & Uncommitted|"
+    r"(?:\S+[#>])? ?(?:show install summary)?"
+)
+
+
+def check_install(output, numbers):
+    groups = []
+    timers = []
+    known = True
+
+    for line in output.splitlines():
+        line = " ".join(SYSLOG.sub("", line).split())
+
+        if INSTALL_FILLER.fullmatch(line):
+            continue
+
+        group = INSTALL_GROUP.fullmatch(line)
+        row = INSTALL_ROW.fullmatch(line)
+
+        if group:
+            groups.append({
+                "switches": [int(n) for n in group[1].split()],
+                "columns": False,
+                "rows": []
+            })
+        elif line.startswith("Auto abort timer:"):
+            timers.append(line)
+        elif line == INSTALL_COLUMNS and groups:
+            groups[-1]["columns"] = True
+        elif row and groups and groups[-1]["columns"]:
+            groups[-1]["rows"].append(row.groups())
+        else:
+            known = False
+
+    issues = []
+    notes = []
+
+    if not known or not groups:
+        issues.append("show install summary layout not recognised")
+
+    states = {state for group in groups for _, state in group["rows"]}
+
+    if states & {"U", "D"}:
+        issues.append("Install has uncommitted or deactivated packages")
+
+    # Every member needs a group, and every group an image
+    # that is committed.
+    listed = set()
+    uncommitted = set()
+
+    for group in groups:
+        listed.update(group["switches"])
+
+        if ("IMG", "C") not in group["rows"]:
+            uncommitted.update(group["switches"])
+
+    uncommitted.update(set(numbers) - listed)
+
+    if uncommitted:
+        issues.append(
+            "No committed image for switch " +
+            " ".join(map(str, sorted(uncommitted)))
+        )
+
+    if set(timers) != {"Auto abort timer: inactive"}:
+        issues.append("Auto abort timer is not shown as inactive")
+
+    if "I" in states:
+        notes.append("Note: inactive package listed")
+
+    return issues, notes
+
+
+BOOT_FILE = r"(?:boot)?flash:packages\.conf;?"
+
+
+def check_boot_lines(lines, prefix, where):
+    """Check the BOOT and manual boot lines of one switch."""
+
+    boot = [
+        line for line in lines
+        if line.startswith(prefix + "BOOT variable")
+    ]
+    manual = [
+        line for line in lines
+        if line.startswith((
+            prefix + "Manual Boot", prefix + "MANUAL_BOOT"
+        ))
+    ]
+    issues = []
+
+    if not boot or not all(
+        re.fullmatch(prefix + r"BOOT variable = " + BOOT_FILE, line)
+        for line in boot
+    ):
+        issues.append(f"BOOT variable is not packages.conf on {where}")
+
+    if not manual or not all(
+        re.fullmatch(
+            prefix + r"(?:Manual Boot|MANUAL_BOOT variable) = no", line
+        )
+        for line in manual
+    ):
+        issues.append(f"Manual boot is not 'no' on {where}")
+
+    return issues
+
+
+def check_boot(output, numbers):
+    lines = [" ".join(line.split()) for line in output.splitlines()]
+
+    # A file name on a line of its own is the rest of a
+    # BOOT variable that wrapped.
+    wrapped = any(re.fullmatch(r"[\w-]+:\S*", line) for line in lines)
+
+    # A stack prints one block under each "Switch N" line.
+    blocks = {}
+    preamble = []
+    block = preamble
+
+    for line in lines:
+        header = re.fullmatch(r"Switch (\d+)", line)
+
+        if header:
+            block = blocks.setdefault(int(header[1]), [])
+        else:
+            block.append(line)
+
+    sections = ("Current Boot Variables:", "Boot Variables on next reload:")
+    issues = []
+
+    if blocks:
+        readable = not any("BOOT" in line for line in preamble)
+
+        for number, block in sorted(blocks.items()):
+            issues += check_boot_lines(block, "", f"switch {number}")
+
+            # Both sections must have their own BOOT line.
+            section = None
+            found = set()
+
+            for line in block:
+                if line in sections:
+                    section = line
+                elif line.startswith("BOOT variable"):
+                    found.add(section)
+
+            if not found.issuperset(sections):
+                issues.append(
+                    "BOOT variable not shown both current and on "
+                    f"next reload on switch {number}"
+                )
+
+        for number in sorted(set(numbers) - set(blocks)):
+            issues.append(f"show boot has no block for switch {number}")
+
+    else:
+        # No blocks: one list, then maybe one for the standby.
+        readable = (
+            any(line.startswith("BOOT variable") for line in lines)
+            and not any(line in sections for line in lines)
+        )
+
+        if readable:
+            issues += check_boot_lines(lines, "", "the active switch")
+
+        standby = any(line.startswith("Standby ") for line in lines)
+
+        if standby:
+            issues += check_boot_lines(
+                lines, "Standby ", "the standby switch"
+            )
+
+        # Other members have no lines here, so cannot be seen.
+        covered = 2 if standby else 1
+
+        if readable and len(numbers) > covered:
+            issues.append(
+                f"show boot covers only {covered} of "
+                f"{len(numbers)} stack members"
+            )
+
+    if wrapped or not readable:
+        issues.append("show boot not readable")
+
+    return issues, []
+
+
+# flash:, bootflash:, flash-2:, stby-flash: and so on.
+FLASH_NAME = r"(?:stby-)?(?:boot)?flash(?:-\d+)?:"
+
+
+def check_free_space(output, numbers):
+    header = re.search(
+        r"(?m)^\s*Size\(b\)\s+Free\(b\)\s+Type\s+Flags\s+Prefixes\s*$",
+        output
+    )
+    readable = bool(header)
+    listed = []
+    issues = []
+
+    for line in output.splitlines():
+        line, cut = SYSLOG.subn("", line)
+
+        # A disk row cut off before any name cannot be placed.
+        if (
+            cut and ":" not in line
+            and re.match(r"\*?\s*\d+\s+\d+\s+disk\b", line.strip())
+        ):
+            readable = False
+
+        if not re.search(r"(?<![\w-])" + FLASH_NAME, line):
+            continue
+
+        row = re.fullmatch(
+            r"\*?\s*\d+\s+(\d+)\s+disk\s+\S+\s+(.+)", line.strip()
+        )
+
+        if not row:
+            readable = False
+            continue
+
+        names = [
+            name for name in row[2].split()
+            if re.fullmatch(FLASH_NAME, name)
+        ]
+        listed += names
+
+        if int(row[1]) < MIN_FREE_BYTES:
+            issues.append(
+                f"Less than 1 GB free on {' '.join(names)} "
+                f"({row[1]} bytes)"
+            )
+
+    if not readable or not listed:
+        issues.append("Free flash space not readable")
+
+    notes = []
+
+    # In a stack, flash-N: is the flash of switch N.
+    numbered = {
+        int(match[1])
+        for match in (re.fullmatch(r"flash-(\d+):", n) for n in listed)
+        if match
+    }
+
+    if len(numbers) > 1 and listed:
+        if numbered:
+            for number in sorted(set(numbers) - numbered):
+                issues.append(
+                    f"show file systems has no flash for switch {number}"
+                )
+        else:
+            notes.append(
+                "Note: free space checked only on the flash listed "
+                f"({' '.join(listed)}); stack members cannot be told apart"
+            )
+
+    return issues, notes
+
+
 # ---- Analyze one collected file
 
 def analyze(file):
@@ -328,6 +640,20 @@ def analyze(file):
     if mode != "INSTALL":
         issues.append("Install mode not verified")
 
+    numbers = [number for number, _ in members]
+    notes = []
+
+    for command, check in (
+        ("show install summary", check_install),
+        ("show boot", check_boot),
+        ("show file systems", check_free_space),
+    ):
+        found_issues, found_notes = check(
+            get_command(text, command) or "", numbers
+        )
+        issues += found_issues
+        notes += found_notes
+
     if issues:
         status = "REVIEW"
     elif parse_version(version) == parse_version(TARGET_VERSION):
@@ -335,7 +661,7 @@ def analyze(file):
     else:
         status = "BASIC PASS"
 
-    return version, stack_status, mode, status, issues
+    return version, stack_status, mode, status, issues + notes
 
 # ---- Build one row for each switch
 

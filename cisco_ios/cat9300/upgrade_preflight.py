@@ -157,6 +157,12 @@ try:
 except (OSError, UnicodeDecodeError, csv.Error) as error:
     sys.exit(f"ERROR: cannot read devices.csv: {error}")
 
+# A column name holding a line break has swallowed switch rows.
+if any("\n" in name or "\r" in name for name in columns):
+    sys.exit(
+        "ERROR: devices.csv: a column name spans lines; look for an unclosed quote."
+    )
+
 missing = [name for name in REQUIRED_COLUMNS if name not in columns]
 
 if missing:
