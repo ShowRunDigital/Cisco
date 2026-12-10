@@ -14,7 +14,7 @@
     ".github/workflows/goblin-gate.yml": "8a84d1a491159620ec6119e73db0c4a8bcedf96a1a8b6ca586b67c07b79a7413",
     ".goblin/bin/check_pr_links.py": "a018f7af6b0b778834aa8d7200e5031c0b014a1fe32dd0166a8a5c2a2c429f14",
     ".goblin/bin/goblin_guard.py": "cd03b4192d1425d0af2d5f3183f5024f2f292140d70915d3d2c124827eaf6aad",
-    ".goblin/bin/secret_scan.py": "141ad2a0de4abf23d3f7e87af08640a0a8cb334dd61469ee97703ac85191a270",
+    ".goblin/bin/secret_scan.py": "abbf14509b4b6f272dfb3c73d0817a652958d3d1cbc521e14099f9572d1bf249",
     ".goblin/models.json": "816d010b250dabf7ce245b8c8f3be2b42527dd69d6a970a16eb33f8df89f4294"
   },
   "blocks": {

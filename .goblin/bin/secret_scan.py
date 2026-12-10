@@ -182,6 +182,21 @@ def findings_summary(report_json: str) -> list[str]:
     return lines
 
 
+# Used when the project has no .gitleaks.toml: the default rules plus one narrow exception. The installer's record,
+# .goblin/install.json, pairs file names such as secret_scan.py with sha256 digests, which the generic-api-key rule
+# reads as a key. Only a 64-hex-digit value in that one file is allowed, so any other text there is still scanned.
+BUILTIN_CONFIG = r"""
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "sha256 digests in the GOBLIN install record"
+condition = "AND"
+paths = ['''(^|/)\.goblin/install\.json$''']
+regexes = ['''\b[0-9a-f]{64}\b''']
+"""
+
+
 def build_argv(exe: Path, mode: str, report: Path, config: Path | None) -> list[str]:
     argv = [str(exe), "git"]
     if mode == "staged":
@@ -221,10 +236,15 @@ def scan(mode: str, strict: bool) -> int:
             return 0
         print(f"secret-scan: {exc}.", file=sys.stderr)
         return 1
-    config = root / ".gitleaks.toml"
+    project_config = root / ".gitleaks.toml"
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.json"
-        argv = build_argv(exe, mode, report, config if config.is_file() else None)
+        if project_config.is_file():
+            config = project_config  # the project's own rules win; it must allow the install record itself
+        else:
+            config = Path(tmp) / "gitleaks.toml"
+            config.write_text(BUILTIN_CONFIG, encoding="utf-8")
+        argv = build_argv(exe, mode, report, config)
         try:
             done = subprocess.run(  # noqa: S603
                 argv, cwd=root, capture_output=True, text=True, timeout=SCAN_TIMEOUT, check=False
