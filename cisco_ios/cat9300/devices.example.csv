@@ -1,0 +1,4 @@
+hostname,ip,device_type
+SW-HQ-01,192.0.2.11,cisco_ios
+SW-HQ-02,192.0.2.12,cisco_ios
+SW-HQ-03,192.0.2.13,cisco_ios
