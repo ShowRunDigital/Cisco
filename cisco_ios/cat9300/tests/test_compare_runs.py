@@ -31,14 +31,25 @@ def healthy():
         "show version": fixture("SYNTHETIC_show_version_install_stack.txt"),
         "show inventory": fixture("show_inventory_c9300.txt"),
         "show switch": fixture("show_switch_healthy.txt"),
-        "show platform": fixture("show_platform.txt"),
+        # The capture is from another release, so its Sw Ver is
+        # changed to agree with show version.
+        "show platform": fixture("show_platform.txt").replace("16.12.4", "17.15.6"),
         "show ip interface brief": fixture("SYNTHETIC_show_ip_interface_brief.txt"),
     }
 
 
-def changed(command, old, new):
-    """Healthy sections with one piece of one section replaced."""
+def previous():
+    """The same switch on the release it ran before the upgrade."""
     sections = healthy()
+    for command in ("show version", "show platform"):
+        for new, old in (("17.15.06", "17.12.04"), ("17.15.6", "17.12.4")):
+            sections[command] = sections[command].replace(new, old)
+    return sections
+
+
+def changed(command, old, new, sections=None):
+    """Healthy sections with one piece of one section replaced."""
+    sections = sections or healthy()
     assert old in sections[command], f"{old!r} is not in {command}"
     sections[command] = sections[command].replace(old, new)
     return sections
@@ -96,7 +107,7 @@ class CompareCase(unittest.TestCase):
             return {row["Hostname"]: row for row in csv.DictReader(f)}
 
     def compare(self, before=None, after=None):
-        self.save(self.before, before or healthy())
+        self.save(self.before, before or previous())
         self.save(self.after, after or healthy())
         code, _, err = self.run_main()
         self.assertEqual(err, "")
@@ -117,8 +128,9 @@ class CompareCase(unittest.TestCase):
 
 
 class CleanRuns(CompareCase):
-    def test_identical_runs_are_clean(self):
-        row = self.assert_clean()
+    def test_identical_runs_need_review(self):
+        self.assert_review("Version not higher", healthy(), healthy())
+        row = self.rows()[SWITCH]
         self.assertEqual(row["Before Version"], "17.15.6")
         self.assertEqual(row["After Version"], "17.15.6")
 
@@ -127,10 +139,7 @@ class CleanRuns(CompareCase):
         self.assertIn("module state not checked", row["Notes"])
 
     def test_version_change_alone_is_not_worse(self):
-        old = healthy()
-        old["show version"] = old["show version"].replace("17.15.06", "17.12.04")
-        old["show version"] = old["show version"].replace("17.15.6", "17.12.4")
-        row = self.assert_clean(before=old)
+        row = self.assert_clean()
         self.assertIn("Version changed: 17.12.4 -> 17.15.6", row["Notes"])
 
     def test_interface_that_comes_up_is_not_worse(self):
@@ -138,19 +147,21 @@ class CleanRuns(CompareCase):
             "show ip interface brief",
             "unset  up                    up",
             "unset  down                  down",
+            previous(),
         )
         self.assert_clean(before=before)
 
     def test_member_not_ready_in_both_runs_is_not_worse(self):
-        sections = healthy()
-        sections["show switch"] += "\n 3       Member   0000.0000.0000     0      "
-        sections["show switch"] += "        Provisioned\n"
-        row = self.assert_clean(before=sections, after=sections)
+        runs = previous(), healthy()
+        for sections in runs:
+            sections["show switch"] += "\n 3       Member   0000.0000.0000     0      "
+            sections["show switch"] += "        Provisioned\n"
+        row = self.assert_clean(*runs)
         self.assertIn("3 (Provisioned)", row["Notes"])
 
     def test_windows_line_endings(self):
-        for folder in (self.before, self.after):
-            text = collected(healthy()).replace("\n", "\r\n")
+        for folder, sections in ((self.before, previous()), (self.after, healthy())):
+            text = collected(sections).replace("\n", "\r\n")
             (folder / f"{SWITCH}.txt").write_bytes(text.encode("utf-8"))
         self.assertEqual(self.run_main()[0], 0)
 
@@ -260,7 +271,7 @@ class Unreadable(CompareCase):
             ):
                 for side in ("before", "after"):
                     with self.subTest(command=command, label=label, side=side):
-                        sections = healthy()
+                        sections = previous() if side == "before" else healthy()
                         if output is None:
                             del sections[command]
                         else:
@@ -369,10 +380,294 @@ class Switches(CompareCase):
         self.assert_review("share one output file")
 
 
+def without(sections, command, start):
+    """Drops the lines of one section that begin with start."""
+    sections[command] = "\n".join(
+        line for line in sections[command].splitlines() if not line.startswith(start)
+    )
+    return sections
+
+
+def with_state(sections, state):
+    """show platform with the capture that has a state table."""
+    output = fixture("show_platform_c9300_state.txt")
+    version = "17.12.4" if "17.12.4" in sections["show platform"] else "17.15.6"
+    output = output.replace("2021-03-03_18.", version)
+    sections["show platform"] = output.replace("Initializing", state)
+    return sections
+
+
+class RunOrder(CompareCase):
+    def setUp(self):
+        super().setUp()
+        self.save(self.before, previous())
+        self.save(self.after, healthy())
+
+    def assert_refused(self, before, after, text):
+        state = snapshot(self.root)
+        code, out, err = self.run_main(
+            "--before", str(before), "--after", str(after), folders=False
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(text, err)
+        self.assertEqual(snapshot(self.root), state)
+
+    def test_swapped_folders(self):
+        self.assert_refused(self.after, self.before, "must be older")
+
+    def test_folder_name_that_gives_no_time(self):
+        other = self.root / "outputs" / "post"
+        other.mkdir()
+        self.assert_refused(self.before, other, "must be older")
+        self.assert_refused(other, self.after, "must be older")
+
+    def test_same_run_name_in_two_places(self):
+        other = self.root / "copy" / BEFORE
+        other.mkdir(parents=True)
+        self.assert_refused(self.before, other, "must be older")
+
+    def test_same_folder_in_another_letter_case(self):
+        other = self.root / "OUTPUTS" / BEFORE
+        # Only a file system that ignores case finds this folder.
+        text = "same folder" if other.is_dir() else "not a folder"
+        self.assert_refused(self.before, other, text)
+
+
+class NoUpgrade(CompareCase):
+    def test_version_lower_after(self):
+        self.assert_review(
+            "Version not higher after: 17.15.6 -> 17.12.4", healthy(), previous()
+        )
+
+    def test_one_member_already_on_the_new_version_before(self):
+        before = previous()
+        before["show version"] = before["show version"].replace(
+            "41    C9300-24P          17.12.04", "41    C9300-24P          17.15.06", 1
+        )
+        self.assert_review("Version not higher", before=before)
+
+
+class BootMode(CompareCase):
+    def test_install_to_bundle(self):
+        after = changed("show version", "INSTALL", "BUNDLE")
+        self.assert_review("Boot mode switch 2: INSTALL -> BUNDLE", after=after)
+
+    def test_bundle_in_both_runs_is_noted(self):
+        before = changed("show version", "INSTALL", "BUNDLE", previous())
+        row = self.assert_clean(before, changed("show version", "INSTALL", "BUNDLE"))
+        self.assertIn("BUNDLE mode in both runs", row["Notes"])
+
+
+class UnknownWords(CompareCase):
+    def test_stack_state_in_both_runs(self):
+        runs = [
+            changed("show switch", "V02     Ready  ", "V02     Rea", sections)
+            for sections in (previous(), healthy())
+        ]
+        self.assert_review("state not recognized: Rea", *runs)
+
+    def test_interface_words_in_both_runs(self):
+        for new in ("u                     up", "up                    u"):
+            with self.subTest(words=new):
+                runs = [
+                    changed(
+                        "show ip interface brief",
+                        "unset  up                    up",
+                        "unset  " + new,
+                        sections,
+                    )
+                    for sections in (previous(), healthy())
+                ]
+                self.assert_review("status not recognized", *runs)
+
+    def test_administratively_down_is_known(self):
+        runs = [
+            changed(
+                "show ip interface brief",
+                "unset  up                    up",
+                "unset  administratively down down",
+                sections,
+            )
+            for sections in (previous(), healthy())
+        ]
+        self.assert_clean(*runs)
+
+    def test_platform_state(self):
+        runs = [with_state(s, "Rea") for s in (previous(), healthy())]
+        self.assert_review("state not recognized: Rea", *runs)
+
+
+class CutShortBefore(CompareCase):
+    def test_interface_list(self):
+        before = without(previous(), "show ip interface brief", "GigabitEthernet")
+        after = changed(
+            "show ip interface brief",
+            "unset  up                    up",
+            "unset  down                  down",
+        )
+        self.assert_review(
+            "Interface GigabitEthernet1/0/1: absent -> down/down", before, after
+        )
+
+    def test_platform_table(self):
+        before = without(previous(), "show platform", " 2 ")
+        self.assert_review("show platform: switch 2 added", before=before)
+
+    def test_stack_table(self):
+        before = without(previous(), "show switch", " 2 ")
+        self.assert_review("Stack member 2: absent -> Ready", before=before)
+
+
+class PlatformVersion(CompareCase):
+    def test_sw_ver_that_disagrees_with_show_version(self):
+        for side, sections in (("before", previous()), ("after", healthy())):
+            with self.subTest(side=side):
+                row = sections["show platform"].splitlines()[-1]
+                other = row.rsplit(None, 1)[0] + "  16.12.4"
+                sections["show platform"] = sections["show platform"].replace(
+                    row, other
+                )
+                self.assert_review(
+                    f"{side}: show platform: switch 2 Sw Ver 16.12.4 does not match",
+                    **{side: sections},
+                )
+
+
+class PlatformState(CompareCase):
+    def runs(self, old, new):
+        return with_state(previous(), old), with_state(healthy(), new)
+
+    def test_ready_in_both_runs(self):
+        row = self.assert_clean(*self.runs("Ready", "Ready"))
+        self.assertIn("module state not checked", row["Notes"])
+
+    def test_ready_then_not_ready(self):
+        self.assert_review(
+            "show platform: switch 1 state: Ready -> Initializing",
+            *self.runs("Ready", "Initializing"),
+        )
+
+    def test_state_table_gone_after(self):
+        after = healthy()
+        after["show platform"] = "\n".join(
+            with_state(healthy(), "Ready")["show platform"].splitlines()[:3]
+        )
+        self.assert_review(
+            "show platform: switch 1 state: Ready -> not shown",
+            with_state(previous(), "Ready"),
+            after,
+        )
+
+    def test_not_ready_in_both_runs_is_noted(self):
+        row = self.assert_clean(*self.runs("Initializing", "Initializing"))
+        self.assertIn("1 (Initializing)", row["Notes"])
+
+    def test_capture_as_collected_is_readable(self):
+        after = healthy()
+        after["show platform"] = fixture("show_platform_c9300_state.txt")
+        code, row = self.compare(after=after)
+        self.assertEqual(code, 1)
+        self.assertNotIn("not readable", row["Findings"])
+        self.assertIn("Sw Ver 2021-03-03_18. does not match", row["Findings"])
+
+    def test_state_table_that_is_cut_short_or_does_not_fit(self):
+        complete = with_state(healthy(), "Ready")["show platform"].rstrip("\n")
+        lines = complete.splitlines()
+        for label, output in (
+            ("no state rows", "\n".join(lines[:-1])),
+            ("no state header", "\n".join(lines[:4])),
+            ("another switch", complete.replace("*1 ", "*2 ")),
+            ("extra line", complete + "\n--More--"),
+        ):
+            with self.subTest(label):
+                after = healthy()
+                after["show platform"] = output
+                self.assert_review("after: show platform: not readable", after=after)
+
+
+class OtherRules(CompareCase):
+    def test_row_that_appears_twice(self):
+        after = healthy()
+        after["show switch"] += "\n" + after["show switch"].splitlines()[-1]
+        self.assert_review("after: show switch: not readable", after=after)
+
+    def test_version_table_without_rows(self):
+        after = healthy()
+        for start in ("*    1 ", "     2 "):
+            without(after, "show version", start)
+        self.assert_review("after: show version: not readable", after=after)
+
+    def test_text_above_a_table_header(self):
+        for command in ("show platform", "show ip interface brief"):
+            with self.subTest(command=command):
+                after = healthy()
+                after[command] = "something unexpected\n" + after[command]
+                self.assert_review(f"after: {command}: not readable", after=after)
+
+    def test_inventory_name_that_appears_twice(self):
+        after = healthy()
+        after["show inventory"] += (
+            '\n\nNAME: "Switch 1", DESCR: "C9300-24T"\n'
+            "PID: C9300-24T         , VID: V03  , SN: SER00000010\n"
+        )
+        self.assert_review("after: show inventory: not readable", after=after)
+
+    def test_byte_order_mark(self):
+        for folder, sections in ((self.before, previous()), (self.after, healthy())):
+            text = collected(sections).lstrip("\n")
+            (folder / f"{SWITCH}.txt").write_text(text, encoding="utf-8-sig")
+        self.assertEqual(self.run_main()[0], 0, self.rows()[SWITCH])
+
+    def test_version_table_row_that_is_not_a_member(self):
+        after = without(healthy(), "show switch", " 2 ")
+        self.assert_review("after: version table does not match", after=after)
+
+    def test_interface_status_alone_no_longer_up(self):
+        after = changed(
+            "show ip interface brief",
+            "unset  up                    up",
+            "unset  down                  up",
+        )
+        self.assert_review(
+            "Interface GigabitEthernet1/0/1: up/up -> down/up", after=after
+        )
+
+    def test_interface_that_was_not_up_is_gone(self):
+        before = previous()
+        before["show ip interface brief"] = (
+            before["show ip interface brief"].rstrip("\n")
+            + "\nGigabitEthernet1/0/2   unassigned      YES unset  down  down\n"
+        )
+        self.assert_clean(before=before)
+
+    def test_failed_run_leaves_no_old_report(self):
+        self.save(self.before, previous())
+        self.save(self.after, healthy())
+        (self.after / REPORT).write_text("old", encoding="utf-8")
+        self.devices.write_bytes(b"\xff\xfe\x00")
+        code, _, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR", err)
+        self.assertFalse((self.after / REPORT).exists())
+
+    def test_no_switches_at_all(self):
+        self.list_devices()
+        code, out, _ = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("Switches compared: 0", out)
+
+    def test_summary_says_what_a_clean_result_covers(self):
+        self.save(self.before, previous())
+        self.save(self.after, healthy())
+        code, out, _ = self.run_main()
+        self.assertEqual(code, 0, out)
+        self.assertIn("nothing worse only in what was checked", out)
+
+
 class Arguments(CompareCase):
     def setUp(self):
         super().setUp()
-        self.save(self.before, healthy())
+        self.save(self.before, previous())
         self.save(self.after, healthy())
 
     def assert_usage_error(self, *arguments):
@@ -436,7 +731,7 @@ class DefaultFolders(CompareCase):
         older = self.root / "outputs" / "20261101_080000"
         older.mkdir()
         (self.root / "outputs" / "zzz_not_a_run").mkdir()
-        self.save(self.before, healthy())
+        self.save(self.before, previous())
         self.save(self.after, healthy())
         result = self.run_copy()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

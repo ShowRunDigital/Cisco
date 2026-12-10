@@ -18,6 +18,8 @@ CiscoTestAutomation/genieparser
     https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowInstallSummary/cli/equal/golden_output_5_output.txt
   show_inventory_c9300.txt
     https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/cat9k/c9300/tests/ShowInventory/cli/equal/golden_output_2_output.txt
+  show_platform_c9300_state.txt
+    https://raw.githubusercontent.com/CiscoTestAutomation/genieparser/main/src/genie/libs/parser/iosxe/tests/ShowPlatform/cli/equal/golden_output_5_output.txt
 
 networktocode/ntc-templates
   show_switch_healthy.txt

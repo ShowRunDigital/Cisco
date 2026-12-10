@@ -4,8 +4,12 @@
 # one taken before an upgrade and one taken after.
 # Does not connect to switches or change configs.
 #
+# Compared: version, boot mode, stack members,
+# show platform, interfaces and inventory. Nothing else
+# is checked, so exit 0 is not proof of a good upgrade.
+#
 # Exit codes:
-#   0  every switch compared cleanly, nothing worse
+#   0  nothing worse only in what was checked
 #   1  something needs review
 #   2  usage error
 # ==================================================
@@ -41,6 +45,16 @@ CLI_ERROR = re.compile(
 # The heading the collector writes above each command.
 HEADING = r"^={60}\nCOMMAND:[ \t]*"
 HEADING_END = r"[ \t]*\n={60}$"
+
+# The collector names each run folder YYYYMMDD_HHMMSS,
+# so sorting by name is sorting by time.
+RUN_NAME = r"\d{8}_\d{6}"
+
+# State and status words this script knows. Any other
+# word is reported, because it may be garbled or cut off.
+SWITCH_STATES = {"Ready", "Provisioned", "Removed", "V-Mismatch", "Initializing"}
+INTERFACE_STATUS = {"up", "down", "administratively down"}
+INTERFACE_PROTOCOL = {"up", "down"}
 
 
 # Output that cannot be relied on. It is always reported,
@@ -124,7 +138,7 @@ def normal_version(version):
     return ".".join(str(int(n)) for n in numbers) + suffix.lower()
 
 
-# Returns (every version shown, member numbers in the table).
+# Returns (every version shown, {member: (version, mode)}).
 def read_version(output):
     shown = re.search(r"(?i)Cisco IOS XE Software,\s*Version\s+(\S+)", output)
     header = re.search(r"(?m)^Switch\s+Ports\s+Model\s+SW Version.*\n[- \t]+\n", output)
@@ -143,16 +157,17 @@ def read_version(output):
 
     table = read_rows(
         lines,
-        r"\s*\*?\s*(\d+)\s+\d+\s+\S+\s+(\S+)\s+\S+\s+(?:INSTALL|BUNDLE)\s*",
+        r"\s*\*?\s*(\d+)\s+\d+\s+\S+\s+(\S+)\s+\S+\s+(INSTALL|BUNDLE)\s*",
     )
 
     if not table:
         raise Unreadable("not readable")
 
     versions = {normal_version(shown[1].rstrip(","))}
-    versions |= {normal_version(row[0]) for row in table.values()}
+    members = {n: (normal_version(v), mode) for n, (v, mode) in table.items()}
+    versions |= {version for version, _ in members.values()}
 
-    return versions, set(table)
+    return versions, members
 
 
 # Returns {member number: state}.
@@ -173,9 +188,30 @@ def read_switch(output):
     return {number: row[0] for number, row in rows.items()}
 
 
-# Returns {switch number: (model, serial number)}.
-# This is the only layout the fixtures show. It has no
-# module state, so any other layout is not readable.
+# Returns {switch number: state} from the table that some
+# releases print under the switch list.
+def read_platform_state(lines):
+    layout = (
+        r"Switch/Stack Mac Address\s*:\s*\S.*",
+        r"Mac persistency wait time:\s*\S.*",
+        r"\s*Current\s*",
+        r"Switch#\s+Role\s+Priority\s+State\s*",
+        r"-+\s*",
+    )
+
+    if len(lines) <= len(layout) or not all(map(re.fullmatch, layout, lines)):
+        raise Unreadable("not readable")
+
+    rows = read_rows(
+        lines[len(layout) :],
+        r"\s*\*?\s*(\d+)\s+\S+\s+\d+\s+(\S.*?)\s*",
+    )
+
+    return {number: row[0] for number, row in rows.items()}
+
+
+# Returns {switch number: (model, serial number, Sw Ver,
+# state)}. The state is None when there is no state table.
 def read_platform(output):
     above, lines = split_table(
         output,
@@ -186,11 +222,25 @@ def read_platform(output):
     if above.strip():
         raise Unreadable("not readable")
 
-    return read_rows(
-        lines,
-        r"\s*\*?\s*(\d+)\s+\d+\s+(\S+)\s+(\S+)\s+"
-        r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\s+\S+\s+\S+\s*",
+    end = next(
+        (i for i, line in enumerate(lines) if line.startswith("Switch/Stack Mac")),
+        len(lines),
     )
+    rows = read_rows(
+        lines[:end],
+        r"\s*\*?\s*(\d+)\s+\d+\s+(\S+)\s+(\S+)\s+"
+        r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\s+\S+\s+(\S+)\s*",
+    )
+    states = {}
+
+    if end < len(lines):
+        states = read_platform_state(lines[end:])
+
+        # Both tables have to list the same switches.
+        if set(states) != set(rows):
+            raise Unreadable("not readable")
+
+    return {number: (*row, states.get(number)) for number, row in rows.items()}
 
 
 # Returns {interface: (status, protocol)}.
@@ -243,6 +293,58 @@ PARSERS = {
 }
 
 
+# ---- Check one run on its own
+
+
+def same_version(shown, expected):
+    try:
+        return normal_version(shown) in expected
+    except Unreadable:
+        return False
+
+
+# The commands of one run have to agree with each other,
+# and use words this script knows.
+def check_run(parsed, side, findings):
+    versions, table = parsed.get("show version", (set(), {}))
+    members = parsed.get("show switch", {})
+    platform = parsed.get("show platform", {})
+
+    # Every Ready member needs a version table row, and
+    # every row needs to be a member.
+    if table and members:
+        ready = {n for n, state in members.items() if state == "Ready"}
+
+        if not ready <= set(table) <= set(members):
+            findings.append(f"{side}: version table does not match show switch")
+
+    for number, (_, _, shown, _) in platform.items():
+        expected = {table[number][0]} if number in table else versions
+
+        if versions and not same_version(shown, expected):
+            findings.append(
+                f"{side}: show platform: switch {number} Sw Ver {shown} "
+                "does not match show version"
+            )
+
+    states = [("show switch", n, state) for n, state in members.items()]
+    states += [("show platform", n, row[3]) for n, row in platform.items()]
+
+    for command, number, state in states:
+        if state is not None and state not in SWITCH_STATES:
+            findings.append(
+                f"{side}: {command}: switch {number} state not recognized: {state}"
+            )
+
+    interfaces = parsed.get("show ip interface brief", {})
+
+    for name, (status, protocol) in interfaces.items():
+        if status not in INTERFACE_STATUS or protocol not in INTERFACE_PROTOCOL:
+            findings.append(
+                f"{side}: Interface {name}: status not recognized: {status}/{protocol}"
+            )
+
+
 # ---- Read one collected file
 
 
@@ -263,20 +365,42 @@ def read_run(file, side, findings):
         except Unreadable as problem:
             findings.append(f"{side}: {command}: {problem}")
 
-    # Every Ready member needs a version table row, and
-    # every row needs to be a member.
-    if "show version" in parsed and "show switch" in parsed:
-        in_table = parsed["show version"][1]
-        members = parsed["show switch"]
-        ready = {n for n, state in members.items() if state == "Ready"}
-
-        if not ready <= in_table <= set(members):
-            findings.append(f"{side}: version table does not match show switch")
+    check_run(parsed, side, findings)
 
     return parsed
 
 
 # ---- Compare the two runs of one switch
+
+
+def version_key(version):
+    *numbers, suffix = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)([a-z]?)", version).groups()
+
+    return (*map(int, numbers), suffix)
+
+
+# An upgrade has to leave every member on a higher version
+# than any member had before.
+def compare_versions(before, after, findings, notes):
+    old = " and ".join(sorted(before[0]))
+    new = " and ".join(sorted(after[0]))
+
+    if old != new:
+        notes.append(f"Version changed: {old} -> {new}")
+
+    if min(map(version_key, after[0])) <= max(map(version_key, before[0])):
+        findings.append(f"Version not higher after: {old} -> {new}")
+
+    for number, (_, mode) in after[1].items():
+        if mode != "BUNDLE":
+            continue
+
+        old_mode = before[1].get(number, (None, "absent"))[1]
+
+        if old_mode == "BUNDLE":
+            notes.append(f"Switch {number} in BUNDLE mode in both runs")
+        else:
+            findings.append(f"Boot mode switch {number}: {old_mode} -> {mode}")
 
 
 def compare_members(before, after, findings, notes):
@@ -286,28 +410,57 @@ def compare_members(before, after, findings, notes):
 
         if new == "absent":
             findings.append(f"Stack member lost: {number} (was {old})")
-        elif new != "Ready" and new != old:
+        elif old == "absent" or (new != "Ready" and new != old):
             findings.append(f"Stack member {number}: {old} -> {new}")
         elif new != "Ready":
             notes.append(f"Not Ready in both runs: {number} ({new})")
+
+
+def compare_platform_state(number, old, new, findings, notes):
+    if new is None:
+        if old == "Ready":
+            findings.append(f"show platform: switch {number} state: Ready -> not shown")
+    elif new != "Ready" and new != old:
+        findings.append(
+            f"show platform: switch {number} state: {old or 'not shown'} -> {new}"
+        )
+    elif new != "Ready":
+        notes.append(f"show platform: not Ready in both runs: {number} ({new})")
 
 
 def compare_platform(before, after, findings, notes):
     for number in sorted(set(before) | set(after), key=int):
         if number not in after:
             findings.append(f"show platform: switch {number} lost")
-        elif number not in before:
-            notes.append(f"show platform: switch {number} added")
-        elif before[number] != after[number]:
-            old = " ".join(before[number])
-            new = " ".join(after[number])
-            findings.append(f"show platform: switch {number}: {old} -> {new}")
+            continue
+
+        if number not in before:
+            findings.append(f"show platform: switch {number} added")
+            old_state = None
+        else:
+            *old, old_state = before[number]
+            new = after[number]
+
+            # Model and serial number. Sw Ver is expected to
+            # change and is checked against show version.
+            if old[:2] != list(new[:2]):
+                findings.append(
+                    f"show platform: switch {number}: "
+                    f"{' '.join(old[:2])} -> {' '.join(new[:2])}"
+                )
+
+        compare_platform_state(number, old_state, after[number][3], findings, notes)
 
     notes.append("show platform lists no module state: module state not checked")
 
 
-# Only an interface that was up can get worse.
+# Only an interface that was up can get worse. One that
+# is new may mean the before list was cut short.
 def compare_interfaces(before, after, findings, notes):
+    for name, (status, protocol) in after.items():
+        if name not in before:
+            findings.append(f"Interface {name}: absent -> {status}/{protocol}")
+
     for name, (status, protocol) in before.items():
         if status != "up" and protocol != "up":
             continue
@@ -339,6 +492,7 @@ def compare_inventory(before, after, findings, notes):
 
 
 COMPARERS = {
+    "show version": compare_versions,
     "show switch": compare_members,
     "show platform": compare_platform,
     "show ip interface brief": compare_interfaces,
@@ -378,9 +532,6 @@ def compare_switch(hostname, before_file, after_file):
 
     if "show version" in after and len(after["show version"][0]) > 1:
         findings.append(f"after: different versions shown: {new}")
-
-    if "Unknown" not in (old, new) and old != new:
-        notes.insert(0, f"Version changed: {old} -> {new}")
 
     return {
         "Hostname": hostname,
@@ -470,13 +621,11 @@ def write_report(report, rows):
 # ---- Command line
 
 
-# The collector names each run folder YYYYMMDD_HHMMSS,
-# so sorting by name is sorting by time.
 def latest_runs():
     return sorted(
         folder
         for folder in OUTPUT.glob("*")
-        if folder.is_dir() and re.fullmatch(r"\d{8}_\d{6}", folder.name)
+        if folder.is_dir() and re.fullmatch(RUN_NAME, folder.name)
     )[-2:]
 
 
@@ -516,8 +665,17 @@ def parse_arguments(argv):
         if not folder.is_dir():
             parser.error(f"not a folder: {folder}")
 
-    if args.before.resolve() == args.after.resolve():
+    if args.before.samefile(args.after):
         parser.error("--before and --after are the same folder")
+
+    # Swapped runs would report every loss as a gain.
+    names = [folder.resolve().name for folder in (args.before, args.after)]
+
+    if not all(re.fullmatch(RUN_NAME, n) for n in names) or names[0] >= names[1]:
+        parser.error(
+            "--before must be older than --after, "
+            "going by run folder names (YYYYMMDD_HHMMSS)"
+        )
 
     return args
 
@@ -552,6 +710,10 @@ def main(argv=None):
         review = sum(1 for row in rows if row["Result"] == "REVIEW")
         print(f"\nSwitches compared: {len(rows)}")
         print(f"Need review: {review}")
+        print(
+            "Exit 0 means nothing worse only in what was checked: version, boot "
+            "mode,\nstack members, show platform, interfaces and inventory."
+        )
 
         if args.dry_run:
             print(f"Dry run: would write {report}")
