@@ -1,0 +1,9 @@
+Switch  Ports    Model                Serial No.   MAC address     Hw Ver.       Sw Ver.
+------  -----   ---------             -----------  --------------  -------       --------
+1       8      C9300-8V              SER00000018  0000.5e00.5312  V02           2021-03-03_18.
+Switch/Stack Mac Address : 0000.5e00.5312 - Local Mac Address
+Mac persistency wait time: Indefinite
+                                   Current
+Switch#   Role        Priority      State
+-------------------------------------------
+*1       Active          1          Initializing
