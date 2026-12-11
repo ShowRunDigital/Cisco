@@ -1668,6 +1668,7 @@ for row, (issues, ring, _) in zip(rows, screens):
         sum(not issue.startswith("Note: ") for issue in issues)
     ])
 
+
 def split_notes(issues):
     """The findings and the notes, each in their order."""
 
