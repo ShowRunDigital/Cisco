@@ -31,6 +31,13 @@ def healthy():
         "show version": fixture("SYNTHETIC_show_version_install_stack.txt"),
         "show inventory": fixture("show_inventory_c9300.txt"),
         "show switch": fixture("show_switch_healthy.txt"),
+        "show switch stack-ports summary": fixture(
+            "SYNTHETIC_show_switch_stack_ports_summary.txt"
+        ),
+        "show switch neighbors": fixture("SYNTHETIC_show_switch_neighbors.txt"),
+        "show switch stack-ring speed": fixture(
+            "SYNTHETIC_show_switch_stack_ring_speed.txt"
+        ),
         # The capture is from another release, so its Sw Ver is
         # changed to agree with show version.
         "show platform": fixture("show_platform.txt").replace("16.12.4", "17.15.6"),
@@ -1107,6 +1114,123 @@ class DefaultFolders(CompareCase):
         result = self.run_copy()
         self.assertEqual(result.returncode, 2)
         self.assertIn("two run folders", result.stderr)
+
+
+PORTS = "show switch stack-ports summary"
+NEIGHBORS = "show switch neighbors"
+RING = "show switch stack-ring speed"
+
+GOOD_PORT = "  2/1     OK        1     50 cm     Yes  Yes  Yes   1   No"
+DOWN_PORT = "  2/1     Down      None  50 cm     No   No   No    2   No"
+
+
+def both(command, old, new):
+    """The same change in the before run and the after run."""
+    return [changed(command, old, new, run) for run in (previous(), healthy())]
+
+
+class StackLinks(CompareCase):
+    def test_port_worse_after(self):
+        after = changed(PORTS, GOOD_PORT, DOWN_PORT)
+        self.assert_review(f"{PORTS}: port 2/1: OK -> status Down", after=after)
+
+    def test_each_port_value_worse_after(self):
+        for old, new, word in (
+            ("Yes  Yes  Yes   1   No", "No   Yes  Yes   1   No", "Link OK No"),
+            ("Yes  Yes  Yes   1   No", "Yes  No   Yes   1   No", "Link Active No"),
+            ("Yes  Yes  Yes   1   No", "Yes  Yes  No    1   No", "Sync OK No"),
+            ("Yes  Yes  Yes   1   No", "Yes  Yes  Yes   1   Yes", "In Loopback Yes"),
+        ):
+            with self.subTest(word=word):
+                row = GOOD_PORT.replace(old, new)
+                self.assertNotEqual(row, GOOD_PORT)
+                after = changed(PORTS, GOOD_PORT, row)
+                self.assert_review(f"port 2/1: OK -> {word}", after=after)
+
+    def test_port_bad_in_both_runs_is_noted(self):
+        row = self.assert_clean(*both(PORTS, GOOD_PORT, DOWN_PORT))
+        self.assertIn(f"{PORTS}: port 2/1 bad in both runs: status Down", row["Notes"])
+
+    def test_port_bad_in_a_new_way_is_worse(self):
+        before = changed(PORTS, GOOD_PORT, DOWN_PORT, previous())
+        after = changed(PORTS, GOOD_PORT, DOWN_PORT.replace("Down  ", "Absent"))
+        self.assert_review("-> status Absent", before, after)
+
+    def test_port_that_recovers_is_not_worse(self):
+        self.assert_clean(before=changed(PORTS, GOOD_PORT, DOWN_PORT, previous()))
+
+    def test_neighbor_lost_after(self):
+        after = changed(NEIGHBORS, "2         1             1", "2    1    None")
+        self.assert_review(f"{NEIGHBORS}: port 2/2: OK -> neighbor None", after=after)
+
+    def test_neighbor_none_in_both_runs_is_noted(self):
+        runs = both(NEIGHBORS, "2         1             1", "2    1    None")
+        row = self.assert_clean(*runs)
+        self.assertIn(f"{NEIGHBORS}: port 2/2 bad in both runs", row["Notes"])
+
+    def test_ring_worse_after(self):
+        after = changed(RING, "Full", "Half")
+        self.assert_review("Stack ring configuration: Full -> Half", after=after)
+
+    def test_ring_half_in_both_runs_is_noted(self):
+        row = self.assert_clean(*both(RING, "Full", "Half"))
+        self.assertIn("Stack ring configuration Half in both runs", row["Notes"])
+
+    def test_unknown_ring_word_in_both_runs(self):
+        self.assert_review(f"{RING}: not readable", *both(RING, "Full", "Ful"))
+
+    def test_port_not_listed(self):
+        for side, sections in (("before", previous()), ("after", healthy())):
+            with self.subTest(side=side):
+                sections = without(sections, PORTS, "  2/2")
+                self.assert_review(
+                    f"{side}: {PORTS}: port 2/2 not listed", **{side: sections}
+                )
+
+    def test_neighbor_row_not_listed(self):
+        after = without(healthy(), NEIGHBORS, "      2 ")
+        self.assert_review(f"after: {NEIGHBORS}: port 2/1 not listed", after=after)
+
+    def test_port_of_an_unknown_switch(self):
+        after = healthy()
+        after[PORTS] += "  3/1  OK  1  50cm  Yes  Yes  Yes  1  No\n"
+        self.assert_review(f"after: {PORTS}: switch 3 not in show switch", after=after)
+
+    def test_reordered_or_truncated_table(self):
+        for command, old, new in (
+            (PORTS, "OK    Active  OK", "Active  OK    OK"),
+            (PORTS, GOOD_PORT, GOOD_PORT[:-2]),
+            (NEIGHBORS, "Port 1       Port 2", "Port 2       Port 1"),
+            (NEIGHBORS, "2         1             1", "2         1"),
+        ):
+            with self.subTest(command=command, new=new):
+                runs = both(command, old, new)
+                self.assert_review(f"after: {command}: not readable", *runs)
+
+
+def standalone(sections):
+    """One switch, with the documented standalone port table."""
+    for command in ("show switch", "show platform"):
+        sections = without(sections, command, " 2 ")
+    sections = without(sections, "show version", "     2 ")
+    sections[PORTS] = fixture("SYNTHETIC_show_switch_stack_ports_summary_single.txt")
+    # What a standalone switch prints here is not known.
+    sections[NEIGHBORS] = "not known"
+    sections[RING] = "not known"
+    return sections
+
+
+class StandaloneLinks(CompareCase):
+    def test_absent_cables_and_loopback_are_not_flagged(self):
+        row = self.assert_clean(standalone(previous()), standalone(healthy()))
+        self.assertNotIn("Stack", row["Notes"])
+
+    def test_unrecognised_port_table_is_review(self):
+        after = standalone(healthy())
+        after[PORTS] = "something unexpected"
+        self.assert_review(
+            f"after: {PORTS}: not readable", standalone(previous()), after
+        )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,4 @@
+Sw#/Port#  Port    Neighbor  Cable     Link  Link    Sync  #Changes   In
+           Status            Length    OK    Active  OK    To LinkOK  Loopback
+  1/1     Absent    None    No cable  No    No      No        1        Yes
+  1/2     Absent    None    No cable  No    No      No        1        Yes

@@ -4,9 +4,10 @@
 # one taken before an upgrade and one taken after.
 # Does not connect to switches or change configs.
 #
-# Compared: version, boot mode, stack members,
-# show platform, interfaces and inventory. Nothing else
-# is checked, so exit 0 is not proof of a good upgrade.
+# Compared: version, boot mode, stack members, stack ports,
+# neighbors and ring, show platform, interfaces and
+# inventory. Nothing else is checked, so exit 0 is not
+# proof of a good upgrade.
 #
 # devices.csv needs hostname and ip columns. A blank
 # hostname, or a hostname or ip used twice, needs review.
@@ -26,6 +27,7 @@
 
 import argparse
 import csv
+import functools
 import ipaddress
 import os
 import re
@@ -295,6 +297,105 @@ def read_inventory(output):
     return entries
 
 
+# ---- Parsers for the stack ports, neighbors and ring
+
+STACK_PORTS = "show switch stack-ports summary"
+STACK_NEIGHBORS = "show switch neighbors"
+STACK_RING = "show switch stack-ring speed"
+
+# The column headings of the port summary, for each known
+# layout. Same layouts and row as preflight_report.py.
+STACK_PORT_HEADERS = (
+    (
+        "sw#/port# port neighbor cable link link sync #changes in "
+        "status length ok active ok to linkok loopback"
+    ),
+    (
+        "sw#/port# port status neighbor cable length link ok link active "
+        "sync ok #changes to linkok in loopback"
+    ),
+)
+STACK_PORT_ROW = (
+    r"(\d+/[12])\s+(OK|Down|Absent)\s+(None|\d+)\s+"
+    r"(?:No cable|Unknown|\d+(?:\.\d+)? ?c?m)\s+"
+    r"(Yes|No)\s+(Yes|No)\s+(Yes|No)\s+\d+\s+(Yes|No)"
+)
+
+
+# Lines without blank lines and rules.
+def stack_lines(output):
+    lines = (line.strip() for line in output.splitlines())
+
+    return [line for line in lines if not re.fullmatch(r"[- \t]*", line)]
+
+
+# Returns {port: what is wrong with it}.
+def read_stack_ports(output):
+    lines = stack_lines(output)
+    start = next(
+        (i for i, line in enumerate(lines) if re.match(r"\d+/", line)), len(lines)
+    )
+    header = " ".join(" ".join(lines[:start]).split()).lower()
+
+    if header not in STACK_PORT_HEADERS or start == len(lines):
+        raise Unreadable("not readable")
+
+    ports = {}
+
+    for port, row in read_rows(lines[start:], STACK_PORT_ROW).items():
+        status, neighbor, link, active, sync, loopback = row
+        checks = (
+            (status != "OK", f"status {status}"),
+            (neighbor == "None", "neighbor None"),
+            (link == "No", "Link OK No"),
+            (active == "No", "Link Active No"),
+            (sync == "No", "Sync OK No"),
+            (loopback == "Yes", "In Loopback Yes"),
+        )
+        ports[port] = tuple(fault for bad, fault in checks if bad)
+
+    return ports
+
+
+# Returns {port: what is wrong with it}.
+def read_neighbors(output):
+    lines = stack_lines(output)
+
+    if len(lines) < 2 or lines[0].replace(" ", "").lower() != "switch#port1port2":
+        raise Unreadable("not readable")
+
+    rows = read_rows(lines[1:], r"(\d+)\s+(None|\d+)\s+(None|\d+)")
+
+    return {
+        f"{number}/{port}": ("neighbor None",) if neighbor == "None" else ()
+        for number, neighbors in rows.items()
+        for port, neighbor in enumerate(neighbors, 1)
+    }
+
+
+# Returns "Full" or "Half".
+def read_ring(output):
+    rows = [
+        re.fullmatch(r"Stack Ring (Speed|Configuration|Protocol)\s*:\s*(\S.*)", line)
+        for line in stack_lines(output)
+    ]
+    values = [row[2] for row in rows if row and row[1] == "Configuration"]
+
+    if not all(rows) or values not in (["Full"], ["Half"]):
+        raise Unreadable("not readable")
+
+    return values[0]
+
+
+# What a single switch prints for neighbors and ring is not
+# known, so those two are only read on a stack.
+STACK_PARSERS = {
+    STACK_PORTS: read_stack_ports,
+    STACK_NEIGHBORS: read_neighbors,
+    STACK_RING: read_ring,
+}
+
+
 PARSERS = {
     "show version": read_version,
     "show switch": read_switch,
@@ -312,6 +413,32 @@ def same_version(shown, expected):
         return normal_version(shown) in expected
     except Unreadable:
         return False
+
+
+# The stack tables have to list both ports of every Ready
+# member, and no switch that is not a member.
+def check_stack_tables(parsed, side, findings):
+    members = parsed.get("show switch", {})
+
+    if not members:
+        return
+
+    for command in (STACK_PORTS, STACK_NEIGHBORS):
+        if command not in parsed:
+            continue
+
+        ports = parsed[command]
+
+        for number in sorted({port.split("/")[0] for port in ports}, key=int):
+            if number not in members:
+                findings.append(
+                    f"{side}: {command}: switch {number} not in show switch"
+                )
+
+        for number, state in members.items():
+            for port in (f"{number}/1", f"{number}/2"):
+                if state == "Ready" and port not in ports:
+                    findings.append(f"{side}: {command}: port {port} not listed")
 
 
 # The commands of one run have to agree with each other,
@@ -370,13 +497,27 @@ def read_run(file, side, findings):
 
     parsed = {}
 
-    for command, parser in PARSERS.items():
+    def parse(command, parser):
         try:
             parsed[command] = parser(get_section(text, command))
         except Unreadable as problem:
             findings.append(f"{side}: {command}: {problem}")
 
+    for command, parser in PARSERS.items():
+        parse(command, parser)
+
+    stacked = len(parsed.get("show switch", {})) > 1
+
+    for command, parser in STACK_PARSERS.items():
+        if stacked or command == STACK_PORTS:
+            parse(command, parser)
+
     check_run(parsed, side, findings)
+    check_stack_tables(parsed, side, findings)
+
+    # A single switch has no stack cables to compare.
+    if not stacked:
+        parsed.pop(STACK_PORTS, None)
 
     return parsed
 
@@ -504,12 +645,46 @@ def compare_inventory(before, after, findings, notes):
             findings.append(f"Inventory changed: {name}: {old} -> {new}")
 
 
+# As for stack members: a new fault is worse, and one that
+# was there before is noted.
+def compare_stack_ports(command, before, after, findings, notes):
+    def order(port):
+        return [int(n) for n in port.split("/")]
+
+    for port in sorted(set(before) | set(after), key=order):
+        if port not in after:
+            findings.append(f"{command}: port {port} no longer listed")
+            continue
+
+        old = before.get(port)
+        new = after[port]
+
+        if set(new) - set(old or ()):
+            was = "not listed" if old is None else ", ".join(old) or "OK"
+            findings.append(f"{command}: port {port}: {was} -> {', '.join(new)}")
+        elif new:
+            notes.append(f"{command}: port {port} bad in both runs: {', '.join(new)}")
+
+
+def compare_ring(before, after, findings, notes):
+    if after == "Full":
+        return
+
+    if before == after:
+        notes.append(f"Stack ring configuration {after} in both runs")
+    else:
+        findings.append(f"Stack ring configuration: {before} -> {after}")
+
+
 COMPARERS = {
     "show version": compare_versions,
     "show switch": compare_members,
     "show platform": compare_platform,
     "show ip interface brief": compare_interfaces,
     "show inventory": compare_inventory,
+    STACK_PORTS: functools.partial(compare_stack_ports, STACK_PORTS),
+    STACK_NEIGHBORS: functools.partial(compare_stack_ports, STACK_NEIGHBORS),
+    STACK_RING: compare_ring,
 }
 
 
@@ -847,7 +1022,8 @@ def main(argv=None):
         print(f"Need review: {review}")
         print(
             "Exit 0 means nothing worse only in what was checked: version, boot "
-            "mode,\nstack members, show platform, interfaces and inventory."
+            "mode,\nstack members, stack ports, neighbors and ring, show platform, "
+            "interfaces\nand inventory."
         )
 
         if args.dry_run:

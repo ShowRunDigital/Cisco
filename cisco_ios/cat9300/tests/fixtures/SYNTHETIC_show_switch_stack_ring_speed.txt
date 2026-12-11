@@ -1,0 +1,3 @@
+Stack Ring Speed         : 1000G
+Stack Ring Configuration: Full
+Stack Ring Protocol      : StackWise
