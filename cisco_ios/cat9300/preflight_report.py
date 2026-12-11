@@ -1187,8 +1187,16 @@ COLUMNS = (
 )
 
 
+def shown_as(match):
+    """Control characters as "?", others by their code point."""
+
+    code = ord(match[0])
+
+    return "?" if code < 128 else f"<U+{code:04X}>"
+
+
 def printable(value):
-    return re.sub(r"[^ -~]", "?", str(value))
+    return re.sub(r"[^ -~]", shown_as, str(value))
 
 
 def wrapped(value, width, first="", rest=""):
@@ -1218,7 +1226,9 @@ def table_row(mark, values):
             (cell[line] if line < len(cell) else "").ljust(width)
             for cell, (_, width) in zip(cells, COLUMNS)
         )
-        print(f"{mark if line == 0 else '  '} {text}".rstrip())
+        # Marked, so the rest of a long value is never
+        # mistaken for the row of another switch.
+        print(f"{mark if line == 0 else '..'} {text}".rstrip())
 
 
 def label(row):
@@ -1245,7 +1255,10 @@ if inventory is None:
         "cannot be listed, so nothing can pass."
     )
 
-print("\nSUMMARY   (!! = REVIEW or NOT COLLECTED)")
+print(
+    "\nSUMMARY   (!! = REVIEW or NOT COLLECTED, "
+    ".. = line above continued)"
+)
 table_row("  ", [title for title, _ in COLUMNS])
 table_row("  ", ["-" * width for _, width in COLUMNS])
 

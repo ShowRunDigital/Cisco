@@ -1293,6 +1293,33 @@ class TerminalLayoutTests(TerminalCase):
         details = self.stdout.split("\nDETAILS", 1)[1]
         self.assertIn(name, "".join(details.split()))
 
+    def test_wrapped_table_lines_are_marked_as_continuations(self):
+        # The tail of this name reads like the row of another switch.
+        name = "core stack building seven SW-9 ON TARGET"
+        passing = "core stack building eight SW-8 ON TARGET"
+        self.inventory(passing, name)
+        self.collect(passing)
+        self.report()
+        table = self.summary_lines()
+        self.assertEqual(
+            [line[:3] for line in table], ["   ", ".. ", "!! ", ".. "], table
+        )
+        self.assertEqual(table[1], ".. SW-8 ON TARGET")
+        self.assertEqual(table[3], ".. SW-9 ON TARGET")
+        self.assertIn(".. = line above continued", self.stdout)
+        self.assertFits()
+
+    def test_non_ascii_hostnames_stay_distinct(self):
+        names = ["SW-\u00e9", "SW-\u00e8", "SW-\U0001f600"]
+        self.inventory(*names)
+        rows = self.report()
+        self.assertEqual(sorted(rows), sorted(names))
+        self.assertTrue(self.stdout.isascii(), self.stdout)
+        shown = ["SW-<U+00E9>", "SW-<U+00E8>", "SW-<U+1F600>"]
+        self.assertEqual([line.split()[1] for line in self.summary_lines()], shown)
+        for name in shown:
+            self.assertIn("Unknown (not collected)", self.block(name))
+
     def test_only_plain_ascii_is_printed(self):
         (self.base / "devices.csv").write_text(
             "hostname,ip\nSW-1,192.0.2.10\nSW-é\x1b[31m\t☃,192.0.2.11\n",
@@ -1311,8 +1338,8 @@ class TerminalLayoutTests(TerminalCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(set(done.stdout) - set(range(32, 127)) - {10, 13}, set())
-        self.assertIn(b"SW-??[31m??", done.stdout)
-        self.assertIn(b"caf??[2J? ?", done.stdout)
+        self.assertIn(b"SW-<U+00E9>?[31m?<U+2603>", done.stdout)
+        self.assertIn(b"caf<U+00E9>?[2J? <U+2603>", done.stdout)
 
     def test_config_content_is_never_printed(self):
         outputs = healthy_outputs()
@@ -1414,6 +1441,63 @@ class FactTests(TerminalCase):
             "Stack ports: Unknown",
         ):
             self.assertIn(line, facts)
+
+    def test_conflicting_uptime_and_reload_reason_are_unknown(self):
+        self.row_for(
+            show_version=fixture("SYNTHETIC_show_version_install_stack.txt")
+            + "switch uptime is 3 days\n"
+            + "Last reload reason: Reload Command\n"
+            + "Last reload reason: Power Failure\n"
+        )
+        self.assertIn("Uptime: Unknown", self.facts())
+        self.assertIn("Last reload reason: Unknown", self.facts())
+
+    def test_conflicting_member_role_is_unknown(self):
+        row = " 2       Standby  0000.5e00.5305     1      V02     Ready"
+        text = changed(
+            fixture("show_switch_healthy.txt"),
+            row,
+            row.replace("Standby", "Member ") + "\n" + row,
+        )
+        self.row_for(show_switch=text)
+        self.assertIn("Member 2: role Unknown, state Ready", self.facts())
+
+    def test_conflicting_member_state_is_unknown(self):
+        row = " 2       Standby  0000.5e00.5305     1      V02     Ready"
+        text = changed(
+            fixture("show_switch_healthy.txt"),
+            row,
+            row.replace("Ready", "Removed") + "\n" + row,
+        )
+        self.row_for(show_switch=text)
+        self.assertIn("Member 2: role Standby, state Unknown", self.facts())
+
+    def test_conflicting_model_and_serial_are_unknown(self):
+        row = (
+            " 2       65     C9300-48P             SER00000009  "
+            "0000.5e00.5308  V03           16.12.4"
+        )
+        text = changed(
+            fixture("show_platform.txt"),
+            row,
+            row.replace("SER00000009", "SER00000010") + "\n" + row,
+        )
+        self.row_for(show_platform=text)
+        facts = self.facts()
+        start = facts.index("Member 2: role Standby, state Ready")
+        self.assertEqual(facts[start + 1], "model Unknown, serial Unknown")
+
+    def test_conflicting_free_flash_is_unknown(self):
+        row = "   11353980928    3943694336      disk     rw   flash-2: stby-flash:"
+        text = changed(
+            fixture("show_file_systems_9300_stack.txt"),
+            row,
+            row.replace("3943694336", "1111111111") + "\n" + row,
+        )
+        self.row_for(show_file_systems=text)
+        facts = self.facts()
+        start = facts.index("Member 2: role Standby, state Ready")
+        self.assertEqual(facts[start + 2], "free flash Unknown")
 
     def test_no_member_rows_gives_unknown_members(self):
         self.row_for(show_switch="x\n", show_platform="x\n")
