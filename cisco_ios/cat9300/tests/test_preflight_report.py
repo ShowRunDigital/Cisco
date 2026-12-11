@@ -21,6 +21,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from test_commands_file import ACTIVE
+
 TESTS = Path(__file__).resolve().parent
 SOURCE = TESTS.parent
 FIXTURES = TESTS / "fixtures"
@@ -51,7 +53,10 @@ def fixture(name):
 
 def healthy_outputs():
     """A healthy two-member INSTALL stack on the target version."""
-    return {
+    # The report wants output for every command in commands.txt.
+    # Those it does not parse get a placeholder line.
+    placeholders = {command: f"output of {command}\n" for command in ACTIVE}
+    return placeholders | {
         "show version": fixture("SYNTHETIC_show_version_install_stack.txt"),
         "show inventory": fixture("show_inventory_c9300.txt"),
         "show switch": fixture("show_switch_healthy.txt"),
