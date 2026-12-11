@@ -1778,6 +1778,46 @@ class EntropyTests(HardwareCase):
         message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console\n"
         self.assertPasses(self.with_output(ENTROPY, self.healthy() + message))
 
+    def test_each_source_that_is_not_listed_is_named(self):
+        for name in ("CPU jitter", "ACT-2", "randfill", "getrandombytes"):
+            with self.subTest(name=name):
+                lines = self.healthy().splitlines()
+                kept = [x for x in lines[1:5] if name not in x]
+                self.assertEqual(len(kept), 3)
+                # Numbered again, so only the missing source is wrong.
+                lines[1:5] = [f"{n}{x[1:]}" for n, x in enumerate(kept, 1)]
+                row = self.with_output(ENTROPY, "\n".join(lines))
+                self.assertReview(row)
+                self.assertEqual(row["Findings"], f"Entropy source {name}: not listed")
+
+    def test_collected_entropy_below_the_target_is_review(self):
+        for target, collected in ((256, 255), (256, 0), (1024, 768)):
+            with self.subTest(target=target, collected=collected):
+                text = changed(self.healthy(), "target = 256", f"target = {target}")
+                text = changed(text, "collected = 768", f"collected = {collected}")
+                row = self.with_output(ENTROPY, text)
+                self.assertReview(row)
+                self.assertEqual(
+                    row["Findings"],
+                    f"Entropy collected {collected} bits is below "
+                    f"target {target} bits",
+                )
+
+    def test_collected_entropy_equal_to_the_target_passes(self):
+        text = changed(self.healthy(), "collected = 768", "collected = 256")
+        self.assertPasses(self.with_output(ENTROPY, text))
+
+    def test_elapsed_time_wording_is_not_judged(self):
+        for elapsed in (
+            "less than 1 minute ago",
+            "1 minute ago",
+            "2 hours 5 minutes ago",
+            "999 minutes ago",
+        ):
+            with self.subTest(elapsed=elapsed):
+                text = changed(self.healthy(), "31 minutes ago", elapsed)
+                self.assertPasses(self.with_output(ENTROPY, text))
+
 
 def environment():
     return fixture("SYNTHETIC_show_environment_all_stack.txt")
@@ -1872,8 +1912,94 @@ class EnvironmentTests(HardwareCase):
         lines = environment().splitlines()
         output = "\n".join(x for x in lines if not re.match(r" SYSTEM \S+ +2 ", x))
         self.assertOnly(
-            output, f"{ENVIRONMENT}: no SYSTEM temperature sensor for switch 2"
+            output,
+            f"{ENVIRONMENT}: no SYSTEM INLET, OUTLET, HOTSPOT temperature sensor "
+            "for switch 2",
         )
+
+    def test_each_required_temperature_sensor_that_is_missing_is_named(self):
+        for number in (1, 2):
+            for name in ("INLET", "OUTLET", "HOTSPOT"):
+                with self.subTest(number=number, name=name):
+                    self.assertOnly(
+                        environment_line(f"SYSTEM {name} {number}", ""),
+                        f"{ENVIRONMENT}: no SYSTEM {name} temperature sensor "
+                        f"for switch {number}",
+                    )
+
+    def test_damaged_system_sensor_row_is_review(self):
+        message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console"
+        row = "SYSTEM OUTLET  2  RED  99 Celsius  0 - 125"
+        for label, damaged in (
+            ("split by a log message", f" S{message}\n{row[1:]}"),
+            ("pager", f" --More-- {row}"),
+            ("stray text", f" x {row}"),
+        ):
+            with self.subTest(label=label):
+                found = self.with_output(
+                    ENVIRONMENT, environment_line("SYSTEM OUTLET 2", damaged)
+                )
+                self.assertReview(
+                    found,
+                    f"{ENVIRONMENT}: temperature sensors not readable",
+                    f"{ENVIRONMENT}: no SYSTEM OUTLET temperature sensor for switch 2",
+                )
+                self.assertIn("Temperatures: Unknown", self.facts())
+
+    def test_unrecognised_line_in_the_sensor_list_is_review(self):
+        # Every required sensor is still there, so only the line is wrong.
+        for line in (
+            " x SYSTEM OUTLET  2  RED  99 Celsius  0 - 125",
+            "YSTEM OUTLET  2  RED  99 Celsius  0 - 125",
+            " ASIC TEMP      2  RED  99 Celsius  0 - 125",
+            " PS1 Vout       2  GOOD",
+            " --More--",
+        ):
+            for before in ("PS1 Vout 1", "SYSTEM HOTSPOT 2"):
+                with self.subTest(line=line, before=before):
+                    lines = environment().splitlines()
+                    place = next(
+                        i
+                        for i, x in enumerate(lines)
+                        if " ".join(x.split()).startswith(before)
+                    )
+                    lines.insert(place, line)
+                    self.assertOnly(
+                        "\n".join(lines),
+                        f"{ENVIRONMENT}: temperature sensors not readable",
+                    )
+
+    def test_known_lines_in_the_sensor_list_pass(self):
+        message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console"
+        heading = (
+            "Sensor List: Environmental Monitoring\n"
+            " Sensor  Location  State  Reading  Range(min-max)\n"
+        )
+        second = (
+            f"{message}\n\n{heading}"
+            " PS1 Vin        2  GOOD  120125 mV  90 - 264\n"
+            " PS2 Vout       2  NOT PRESENT  0 mV  na\n"
+            " PS1 Vout       2  GOOD  56000 mV  na"
+        )
+        self.assertPasses(
+            self.with_output(ENVIRONMENT, environment_line("PS1 Vout 2", second))
+        )
+
+    def test_bad_power_supply_is_named_when_no_members_are_read(self):
+        for values, words in (
+            ("2B  Not Present", "Not Present"),
+            ("2B  PWR-C1-350WAC-P FAKE0000004 Bad Good n/a 350", "Status Bad"),
+            ("2B  Unknown", "row not readable"),
+        ):
+            with self.subTest(values=values):
+                row = self.row_for(
+                    show_switch="something unexpected\n",
+                    show_environment_all=environment_line("2B ", values),
+                )
+                self.assertReview(
+                    row, "Stack state unknown", f"Power supply 2B: {words}"
+                )
+                self.assertNotIn("Power supply 2A", row["Findings"])
 
     def test_ps_sensor_rows_are_not_judged(self):
         output = environment().replace("GOOD ", "NOT PRESENT ")
