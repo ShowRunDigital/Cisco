@@ -106,6 +106,9 @@ OPTIONAL = listed("""
     show device-tracking database
 """)
 
+# Collected after everything else, in this order.
+CONFIGS = ["show running-config", "show startup-config"]
+
 # A "#" line whose first word is "show" is a switched-off command.
 SWITCHED_OFF = re.compile(r"(?m)^[ \t]*#[ \t]*(?=show\b)")
 
@@ -135,6 +138,22 @@ class CommandsFileTests(unittest.TestCase):
 
     def test_optional_commands_are_commented_out(self):
         self.assertCountEqual(optional_commands(self.text), OPTIONAL)
+
+    # The report takes the first matching heading, so config text
+    # shaped like a heading must come after the real results.
+    def test_configs_are_the_last_commands(self):
+        for label, text in (
+            ("as shipped", self.text),
+            ("every optional command on", SWITCHED_OFF.sub("", self.text)),
+        ):
+            with self.subTest(label):
+                self.assertEqual(active_commands(text)[-2:], CONFIGS)
+
+    def test_a_command_after_the_configs_is_noticed(self):
+        changed = self.text + "\n# show tech-support\n"
+        switched_on = SWITCHED_OFF.sub("", changed)
+
+        self.assertNotEqual(active_commands(switched_on)[-2:], CONFIGS)
 
     def test_header_warns_about_secrets_and_privilege(self):
         header = self.text.split("\n\n")[0].lower()

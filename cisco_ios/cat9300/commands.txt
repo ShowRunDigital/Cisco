@@ -7,10 +7,6 @@
 # The login needs privilege 15: the collector does not run
 # "enable".
 
-# Configuration
-show running-config
-show startup-config
-
 # Software, boot, storage and logs
 show version
 show boot
@@ -113,3 +109,12 @@ show crypto entropy status
 # show udld
 # show ip dhcp snooping statistics
 # show device-tracking database
+
+# ------------------------------------------------------------
+# Configuration: KEEP THESE TWO LAST. Add new commands above.
+# The report reads the first heading that matches a command,
+# so config text shaped like a heading could otherwise replace
+# that command's real results.
+# ------------------------------------------------------------
+show running-config
+show startup-config
