@@ -1569,10 +1569,10 @@ class InterfaceFactTests(TerminalCase):
         message = "*Mar  1 00:00:01.000: %LINK-3-UPDOWN: Interface Vlan1, changed"
         head, first, last = self.brief().split("\n")
         for output in (
-            "\n".join((message, head, first, last)),
-            "\n".join((head, first, message, last)),
-            "\n".join((head, first, last, message)),
-            "\n".join((head, first + message, last)),
+            f"{message}\n{head}\n{first}\n{last}",
+            f"{head}\n{first}\n{message}\n{last}",
+            f"{head}\n{first}\n{last}\n{message}",
+            f"{head}\n{first}{message}\n{last}",
         ):
             with self.subTest(output=output):
                 self.assertUnknown(output)
