@@ -1136,6 +1136,7 @@ class StackLinks(CompareCase):
 
     def test_each_port_value_worse_after(self):
         for old, new, word in (
+            ("OK        1   ", "OK        None", "neighbor None"),
             ("Yes  Yes  Yes   1   No", "No   Yes  Yes   1   No", "Link OK No"),
             ("Yes  Yes  Yes   1   No", "Yes  No   Yes   1   No", "Link Active No"),
             ("Yes  Yes  Yes   1   No", "Yes  Yes  No    1   No", "Sync OK No"),
@@ -1179,6 +1180,28 @@ class StackLinks(CompareCase):
     def test_unknown_ring_word_in_both_runs(self):
         self.assert_review(f"{RING}: not readable", *both(RING, "Full", "Ful"))
 
+    def test_extra_line_in_ring_output(self):
+        runs = previous(), healthy()
+        runs[1][RING] += "something unexpected\n"
+        self.assert_review(f"after: {RING}: not readable", *runs)
+
+    def test_port_no_longer_listed(self):
+        # A member that is not Ready need not list its ports, so
+        # only the comparison of the two runs can see this.
+        for command, row in (
+            (PORTS, "  3/1  Down  None  50cm  No  No  No  1  No\n"),
+            (NEIGHBORS, "      3       None          None\n"),
+        ):
+            with self.subTest(command=command):
+                runs = previous(), healthy()
+                for sections in runs:
+                    sections["show switch"] += (
+                        "\n 3       Member   0000.0000.0000     0      "
+                        "        Provisioned\n"
+                    )
+                runs[0][command] += row
+                self.assert_review(f"{command}: port 3/1 no longer listed", *runs)
+
     def test_port_not_listed(self):
         for side, sections in (("before", previous()), ("after", healthy())):
             with self.subTest(side=side):
@@ -1208,6 +1231,54 @@ class StackLinks(CompareCase):
                 self.assert_review(f"after: {command}: not readable", *runs)
 
 
+LOG = "%SYS-5-CONFIG_I: Configured from console by console"
+STAMPED_LOG = f"*Dec 11 08:00:00.000: {LOG}"
+
+
+class StackLogMessages(CompareCase):
+    def test_message_after_healthy_output(self):
+        for message in (LOG, STAMPED_LOG, f"000123: {STAMPED_LOG}"):
+            with self.subTest(message=message):
+                runs = previous(), healthy()
+                for sections in runs:
+                    for command in (PORTS, NEIGHBORS, RING):
+                        sections[command] += f"{message}\n"
+                self.assert_clean(*runs)
+
+    def test_message_on_the_end_of_a_faulty_row(self):
+        after = changed(PORTS, GOOD_PORT, DOWN_PORT + STAMPED_LOG)
+        self.assert_review(f"{PORTS}: port 2/1: OK -> status Down", after=after)
+
+    def test_message_after_a_half_ring(self):
+        after = changed(RING, "Full", f"Half{LOG}")
+        self.assert_review("Stack ring configuration: Full -> Half", after=after)
+
+    def test_message_in_front_of_a_faulty_row(self):
+        after = changed(PORTS, GOOD_PORT, f"{LOG} {DOWN_PORT}")
+        self.assert_review(f"after: {PORTS}: port 2/1 not listed", after=after)
+
+    def test_message_in_front_of_a_neighbor_row(self):
+        row = "      2         1             1"
+        after = changed(NEIGHBORS, row, f"{LOG} 2    1    None")
+        self.assert_review(f"after: {NEIGHBORS}: port 2/1 not listed", after=after)
+
+    def test_message_that_cuts_a_row(self):
+        after = changed(PORTS, GOOD_PORT, GOOD_PORT[:-2] + LOG)
+        self.assert_review(f"after: {PORTS}: not readable", after=after)
+
+    def test_message_in_front_of_the_ring_configuration(self):
+        line = "Stack Ring Configuration: Full"
+        after = changed(RING, line, f"{LOG} {line.replace('Full', 'Half')}")
+        self.assert_review(f"after: {RING}: not readable", after=after)
+
+    def test_cli_error_beside_a_message(self):
+        for command in (PORTS, NEIGHBORS, RING):
+            with self.subTest(command=command):
+                after = healthy()
+                after[command] += f"{LOG}\n% Invalid input detected\n"
+                self.assert_review(f"after: {command}: CLI error", after=after)
+
+
 def standalone(sections):
     """One switch, with the documented standalone port table."""
     for command in ("show switch", "show platform"):
@@ -1224,6 +1295,7 @@ class StandaloneLinks(CompareCase):
     def test_absent_cables_and_loopback_are_not_flagged(self):
         row = self.assert_clean(standalone(previous()), standalone(healthy()))
         self.assertNotIn("Stack", row["Notes"])
+        self.assertNotIn(PORTS, row["Notes"])
 
     def test_unrecognised_port_table_is_review(self):
         after = standalone(healthy())

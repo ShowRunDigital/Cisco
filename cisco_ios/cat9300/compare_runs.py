@@ -322,9 +322,32 @@ STACK_PORT_ROW = (
 )
 
 
-# Lines without blank lines and rules.
+# A log message that arrived while a command was running,
+# with any stamp in front of it. Only the text from there to
+# the end of the line is removed. get_section has already
+# looked for a CLI error, and a row lost or cut this way is
+# reported as not listed or not readable.
+# Same pattern as preflight_report.py.
+SYSLOG = re.compile(
+    r"(?:"
+    # Month and day, with an optional sequence number.
+    r"(?:(?<!\d)\d+: *)?[*.]?"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+    r" +\d{1,2} +(?:\d{4} +)?\d\d:\d\d:\d\d[^%]{0,40}"
+    # ISO date, uptime of 00:12:34 or uptime of 1w2d.
+    r"|(?:(?<!\d)\d{6,}: *)?[*.]?(?:"
+    r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[^%]{0,40}"
+    r"|(?:\d\d:\d\d:\d\d(?:\.\d+)?|\d{1,2}[ywd]\d{1,2}[wdh]): *)"
+    # A sequence number only.
+    r"|(?<!\d)\d{6,}: *"
+    r")?"
+    r"%[A-Z0-9_]+-\d-[A-Z0-9_]+:.*"
+)
+
+
+# Lines without log messages, blank lines and rules.
 def stack_lines(output):
-    lines = (line.strip() for line in output.splitlines())
+    lines = (SYSLOG.sub("", line).strip() for line in output.splitlines())
 
     return [line for line in lines if not re.fullmatch(r"[- \t]*", line)]
 
