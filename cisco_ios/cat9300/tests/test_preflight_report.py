@@ -1799,8 +1799,7 @@ class EntropyTests(HardwareCase):
                 self.assertReview(row)
                 self.assertEqual(
                     row["Findings"],
-                    f"Entropy collected {collected} bits is below "
-                    f"target {target} bits",
+                    f"Entropy collected {collected} bits is below target {target} bits",
                 )
 
     def test_collected_entropy_equal_to_the_target_passes(self):
