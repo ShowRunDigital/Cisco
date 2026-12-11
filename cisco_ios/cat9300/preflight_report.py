@@ -540,6 +540,157 @@ def check_free_space(output, numbers):
     return issues, notes
 
 
+# ---- Check the stack ports, neighbors and ring
+
+# The column headings of "show switch stack-ports summary",
+# for each known layout, in lower case with single spaces.
+# Columns in any other order are not read.
+STACK_PORT_HEADERS = (
+    # Headings on two lines.
+    (
+        "sw#/port# port neighbor cable link link sync #changes in "
+        "status length ok active ok to linkok loopback"
+    ),
+    # Headings on one line.
+    (
+        "sw#/port# port status neighbor cable length link ok link active "
+        "sync ok #changes to linkok in loopback"
+    ),
+)
+
+# Port, status, neighbor, cable length, Link OK, Link Active,
+# Sync OK, changes to LinkOK, In Loopback.
+STACK_PORT_ROW = re.compile(
+    r"(\d+)/([12])\s+(OK|Down|Absent)\s+(None|\d+)\s+"
+    r"(?:No cable|Unknown|\d+(?:\.\d+)? ?c?m)\s+"
+    r"(Yes|No)\s+(Yes|No)\s+(Yes|No)\s+\d+\s+(Yes|No)"
+)
+
+
+def stack_lines(output):
+    """Lines without log messages, blank lines and rules."""
+
+    lines = [SYSLOG.sub("", line).strip() for line in output.splitlines()]
+
+    return [line for line in lines if not re.fullmatch(r"[- \t]*", line)]
+
+
+def check_listed(command, listed, numbers):
+    """Every switch in a stack table has to be a stack member."""
+
+    return [
+        f"{command}: switch {number} not in show switch"
+        for number in sorted(set(listed) - set(numbers))
+    ]
+
+
+# A single switch has no stack cables, so only the layout of
+# its table is checked, not the values.
+def check_stack_ports(output, numbers):
+    command = "show switch stack-ports summary"
+    lines = stack_lines(output)
+    start = next(
+        (i for i, line in enumerate(lines) if re.match(r"\d+/", line)),
+        len(lines)
+    )
+    header = " ".join(" ".join(lines[:start]).split()).lower()
+    rows = [STACK_PORT_ROW.fullmatch(line) for line in lines[start:]]
+    ports = {(int(row[1]), int(row[2])): row for row in rows if row}
+
+    # A row that cannot be read, or a port listed twice,
+    # leaves fewer ports than rows.
+    if header not in STACK_PORT_HEADERS or not rows or len(ports) != len(rows):
+        return [f"{command} not readable"], []
+
+    if not numbers:
+        return [], []
+
+    issues = check_listed(command, [number for number, _ in ports], numbers)
+
+    for number in sorted(set(numbers)):
+        for port in (1, 2):
+            row = ports.get((number, port))
+
+            if not row:
+                issues.append(f"Stack port {number}/{port} not listed")
+                continue
+
+            status, neighbor, link, active, sync, loopback = row.groups()[2:]
+            faults = [
+                fault for bad, fault in (
+                    (status != "OK", f"status {status}"),
+                    (neighbor == "None", "neighbor None"),
+                    (link == "No", "Link OK No"),
+                    (active == "No", "Link Active No"),
+                    (sync == "No", "Sync OK No"),
+                    (loopback == "Yes", "In Loopback Yes"),
+                )
+                if bad
+            ]
+
+            if faults and len(set(numbers)) > 1:
+                issues.append(
+                    f"Stack port {number}/{port}: {', '.join(faults)}"
+                )
+
+    return issues, []
+
+
+# What a single switch prints for the next two commands is
+# not known, so they are only checked on a stack.
+def check_neighbors(output, numbers):
+    if len(set(numbers)) < 2:
+        return [], []
+
+    command = "show switch neighbors"
+    lines = stack_lines(output)
+    header = "".join(lines[:1]).replace(" ", "").lower()
+    rows = [
+        re.fullmatch(r"(\d+)\s+(None|\d+)\s+(None|\d+)", line)
+        for line in lines[1:]
+    ]
+    switches = {int(row[1]): row.groups()[1:] for row in rows if row}
+
+    if header != "switch#port1port2" or not rows or len(switches) != len(rows):
+        return [f"{command} not readable"], []
+
+    issues = check_listed(command, switches, numbers)
+
+    for number in sorted(set(numbers)):
+        if number not in switches:
+            issues.append(f"{command}: no row for switch {number}")
+            continue
+
+        for port, neighbor in enumerate(switches[number], 1):
+            if neighbor == "None":
+                issues.append(
+                    f"Stack port {number}/{port}: neighbor None in {command}"
+                )
+
+    return issues, []
+
+
+def check_ring(output, numbers):
+    if len(set(numbers)) < 2:
+        return [], []
+
+    rows = [
+        re.fullmatch(
+            r"Stack Ring (Speed|Configuration|Protocol)\s*:\s*(\S.*)", line
+        )
+        for line in stack_lines(output)
+    ]
+    values = [row[2] for row in rows if row and row[1] == "Configuration"]
+
+    if not all(rows) or len(values) != 1:
+        return ["show switch stack-ring speed not readable"], []
+
+    if values[0] != "Full":
+        return [f"Stack ring configuration is {values[0]}"], []
+
+    return [], []
+
+
 # ---- Analyze one collected file
 
 def analyze(file):
@@ -647,6 +798,9 @@ def analyze(file):
         ("show install summary", check_install),
         ("show boot", check_boot),
         ("show file systems", check_free_space),
+        ("show switch stack-ports summary", check_stack_ports),
+        ("show switch neighbors", check_neighbors),
+        ("show switch stack-ring speed", check_ring),
     ):
         found_issues, found_notes = check(
             get_command(text, command) or "", numbers

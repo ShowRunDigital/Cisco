@@ -33,6 +33,11 @@ NEW_RUN = "20261201_080000"
 CLI_ERROR = "                    ^\n% Invalid input detected at '^' marker.\n"
 
 # Documented "show switch" states other than Ready.
+# Keys for row_for, which cannot spell a hyphen.
+PORTS = "show switch stack-ports summary"
+NEIGHBORS = "show switch neighbors"
+RING = "show switch stack-ring speed"
+
 NOT_READY_STATES = [
     "Initializing",
     "HA Sync in Progress",
@@ -60,6 +65,13 @@ def healthy_outputs():
         "show version": fixture("SYNTHETIC_show_version_install_stack.txt"),
         "show inventory": fixture("show_inventory_c9300.txt"),
         "show switch": fixture("show_switch_healthy.txt"),
+        "show switch stack-ports summary": fixture(
+            "SYNTHETIC_show_switch_stack_ports_summary.txt"
+        ),
+        "show switch neighbors": fixture("SYNTHETIC_show_switch_neighbors.txt"),
+        "show switch stack-ring speed": fixture(
+            "SYNTHETIC_show_switch_stack_ring_speed.txt"
+        ),
         "show boot": fixture("SYNTHETIC_show_boot_stack.txt"),
         "show install summary": fixture("SYNTHETIC_show_install_summary_committed.txt"),
         "show redundancy": fixture("show_redundancy.txt"),
@@ -150,6 +162,7 @@ class HealthyTests(ReportCase):
             show_switch=fixture("SYNTHETIC_show_switch_single.txt"),
             show_boot=fixture("show_boot_c9300.txt"),
             show_file_systems=fixture("show_file_systems_single.txt"),
+            **{PORTS: fixture("SYNTHETIC_show_switch_stack_ports_summary_single.txt")},
         )
         self.assertEqual(row["Basic Status"], "ON TARGET", row)
         self.assertEqual(row["Findings"], "")
@@ -753,6 +766,7 @@ class BootTests(ReportCase):
             show_switch=fixture("SYNTHETIC_show_switch_single.txt"),
             show_boot=boot,
             show_file_systems=fixture("show_file_systems_single.txt"),
+            **{PORTS: fixture("SYNTHETIC_show_switch_stack_ports_summary_single.txt")},
         )
 
     def test_flat_layout_that_is_ready_passes(self):
@@ -946,6 +960,210 @@ class VersionTests(ReportCase):
         for version in ("BLD_POLARIS_DEV_LATEST", "17.15", "17.15.6:012459"):
             with self.subTest(version=version):
                 self.assertReview(self.with_version(version), "Version not readable")
+
+
+ONE_LINE_HEADER = (
+    "Sw#/Port# Port Status Neighbor Cable Length Link OK Link Active "
+    "Sync OK #Changes to LinkOK In Loopback\n"
+)
+
+# Rows from the documentation for one cable end pulled.
+PULLED_ROWS = (
+    "1/1     OK        2     50 cm     Yes  Yes  Yes   1   No\n"
+    "1/2     Absent    None  No cable  No   No   No    2   No\n"
+    "2/1     Down      None  50 cm     No   No   No    2   No\n"
+    "2/2     OK        1     50 cm     Yes  Yes  Yes   1   No\n"
+)
+
+
+def ports_table():
+    return fixture("SYNTHETIC_show_switch_stack_ports_summary.txt")
+
+
+def with_row(port, row):
+    """The healthy port table with the row of one port replaced."""
+    lines = ports_table().splitlines()
+    found = [i for i, line in enumerate(lines) if line.split()[:1] == [port]]
+    assert len(found) == 1, port
+    lines[found[0]] = row
+    return "\n".join(lines) + "\n"
+
+
+class StackLinkTests(ReportCase):
+    def stack_row(self, command, output):
+        return self.row_for(**{command: output})
+
+    def assertPasses(self, row):
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(row["Findings"], "")
+
+    def test_each_bad_port_value_names_member_and_port(self):
+        good = ["OK", "1", "50cm", "Yes", "Yes", "Yes", "1", "No"]
+        for column, value, word in (
+            (0, "Down", "status Down"),
+            (0, "Absent", "status Absent"),
+            (1, "None", "neighbor None"),
+            (3, "No", "Link OK No"),
+            (4, "No", "Link Active No"),
+            (5, "No", "Sync OK No"),
+            (7, "Yes", "In Loopback Yes"),
+        ):
+            with self.subTest(word=word):
+                cells = list(good)
+                cells[column] = value
+                table = with_row("2/1", "  2/1  " + "  ".join(cells))
+                row = self.stack_row(PORTS, table)
+                self.assertReview(row, f"Stack port 2/1: {word}")
+                self.assertNotIn("Stack port 1/", row["Findings"])
+
+    def test_documented_pulled_cable(self):
+        row = self.stack_row(PORTS, ONE_LINE_HEADER + PULLED_ROWS)
+        self.assertReview(
+            row, "Stack port 1/2: status Absent", "Stack port 2/1: status Down"
+        )
+        self.assertNotIn("Stack port 1/1", row["Findings"])
+
+    def test_other_header_layout_and_cable_lengths_pass(self):
+        for length in ("50cm", "100cm", "3 m", "Unknown"):
+            with self.subTest(length=length):
+                table = ONE_LINE_HEADER + "".join(
+                    f"  {port}   OK   {other}   {length}   Yes  Yes  Yes  1  No\n"
+                    for port, other in (("1/1", 2), ("1/2", 2), ("2/1", 1), ("2/2", 1))
+                )
+                self.assertPasses(self.stack_row(PORTS, table))
+
+    def test_log_message_after_the_table_is_ignored(self):
+        message = "*Dec  1 08:00:00.000: %SYS-5-CONFIG_I: Configured from console\n"
+        self.assertPasses(self.stack_row(PORTS, ports_table() + message))
+
+    def test_every_member_needs_both_ports(self):
+        for port in ("1/1", "2/2"):
+            with self.subTest(port=port):
+                row = self.stack_row(PORTS, with_row(port, ""))
+                self.assertReview(row, f"Stack port {port} not listed")
+
+    def test_unrecognised_port_output_is_review(self):
+        healthy = ports_table()
+        lines = healthy.splitlines()
+        reordered = ONE_LINE_HEADER.replace(
+            "Sync OK #Changes to LinkOK In Loopback",
+            "In Loopback #Changes to LinkOK Sync OK",
+        )
+        for label, table in (
+            ("reordered one line header", reordered + PULLED_ROWS),
+            (
+                "reordered two line header",
+                healthy.replace("OK    Active  OK", "Active  OK    OK"),
+            ),
+            ("no header", "\n".join(lines[3:])),
+            ("header only", "\n".join(lines[:3])),
+            ("half a header", "\n".join(lines[:1] + lines[3:])),
+            ("row cut short", healthy.rstrip()[: -len("No")]),
+            ("row cut in a word", healthy.rstrip()[:-1]),
+            ("unknown status", healthy.replace("OK        2", "Up        2", 1)),
+            ("port 3", healthy.replace("2/2", "2/3")),
+            ("row twice", healthy + lines[-1] + "\n"),
+            ("extra line", healthy + "--More--\n"),
+            ("placeholder", "something unexpected\n"),
+        ):
+            with self.subTest(label=label):
+                row = self.stack_row(PORTS, table)
+                self.assertReview(row, "show switch stack-ports summary not readable")
+
+    def test_port_of_a_switch_that_show_switch_lacks_is_review(self):
+        table = ports_table() + "  3/1  OK  1  50cm  Yes  Yes  Yes  1  No\n"
+        self.assertReview(self.stack_row(PORTS, table), "switch 3 not in show switch")
+
+    def test_neighbor_none(self):
+        healthy = fixture("SYNTHETIC_show_switch_neighbors.txt")
+        table = healthy.replace("2         1             1", "2         1   None")
+        self.assertNotEqual(table, healthy)
+        row = self.stack_row(NEIGHBORS, table)
+        self.assertReview(row, "Stack port 2/2: neighbor None in show switch neighbors")
+
+    def test_unrecognised_neighbors_output_is_review(self):
+        healthy = fixture("SYNTHETIC_show_switch_neighbors.txt")
+        for label, table, word in (
+            (
+                "reordered",
+                healthy.replace("Port 1       Port 2", "Port 2       Port 1"),
+                "not readable",
+            ),
+            ("cut row", healthy.rstrip()[:-1], "not readable"),
+            ("header only", healthy[: healthy.index("      1  ")], "not readable"),
+            ("extra line", healthy + "--More--\n", "not readable"),
+            (
+                "member missing",
+                "".join(healthy.splitlines(keepends=True)[:-1]),
+                "no row for switch 2",
+            ),
+            (
+                "unknown switch",
+                healthy + "      3   1   1\n",
+                "switch 3 not in show switch",
+            ),
+        ):
+            with self.subTest(label=label):
+                row = self.stack_row(NEIGHBORS, table)
+                self.assertReview(row, "show switch neighbors", word)
+
+    def test_ring_that_is_not_full(self):
+        healthy = fixture("SYNTHETIC_show_switch_stack_ring_speed.txt")
+        for value in ("Half", "Ful"):
+            with self.subTest(value=value):
+                row = self.stack_row(RING, healthy.replace("Full", value))
+                self.assertReview(row, f"Stack ring configuration is {value}")
+
+    def test_unrecognised_ring_output_is_review(self):
+        healthy = fixture("SYNTHETIC_show_switch_stack_ring_speed.txt")
+        for label, output in (
+            ("no configuration", healthy.splitlines()[0]),
+            ("empty value", healthy.replace("Full", "")),
+            ("twice", healthy + "Stack Ring Configuration: Full\n"),
+            ("extra line", healthy + "--More--\n"),
+        ):
+            with self.subTest(label=label):
+                row = self.stack_row(RING, output)
+                self.assertReview(row, "show switch stack-ring speed not readable")
+
+    def test_missing_stack_command_is_review(self):
+        for command in (PORTS, NEIGHBORS, RING):
+            with self.subTest(command=command):
+                outputs = healthy_outputs()
+                del outputs[command]
+                self.inventory("SW-1")
+                self.collect("SW-1", outputs)
+                self.assertReview(self.report()["SW-1"], f"{command} not readable")
+
+
+class SingleSwitchLinkTests(ReportCase):
+    def single(self, **replaced):
+        outputs = {
+            "show version": fixture("SYNTHETIC_show_version_install_single.txt"),
+            "show switch": fixture("SYNTHETIC_show_switch_single.txt"),
+            "show boot": fixture("show_boot_c9300.txt"),
+            "show file systems": fixture("show_file_systems_single.txt"),
+            PORTS: fixture("SYNTHETIC_show_switch_stack_ports_summary_single.txt"),
+            # What a standalone switch prints here is not known.
+            NEIGHBORS: "not known\n",
+            RING: "not known\n",
+        } | replaced
+        return self.row_for(**{k.replace("_", " "): v for k, v in outputs.items()})
+
+    def test_absent_cables_and_loopback_are_not_flagged(self):
+        row = self.single()
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(row["Findings"], "")
+
+    def test_unrecognised_port_table_is_still_review(self):
+        table = fixture("SYNTHETIC_show_switch_stack_ports_summary_single.txt")
+        for label, output, word in (
+            ("garbled", "something unexpected\n", "summary not readable"),
+            ("cut short", table[: table.index("  1/2")], "Stack port 1/2 not listed"),
+            ("a second switch", ports_table(), "switch 2 not in show switch"),
+        ):
+            with self.subTest(label=label):
+                self.assertReview(self.single(**{PORTS: output}), word)
 
 
 if __name__ == "__main__":
