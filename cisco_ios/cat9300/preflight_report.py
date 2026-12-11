@@ -9,6 +9,7 @@ import ipaddress
 import os
 import re
 import sys
+import textwrap
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -584,10 +585,9 @@ def check_listed(command, listed, numbers):
     ]
 
 
-# A single switch has no stack cables, so only the layout of
-# its table is checked, not the values.
-def check_stack_ports(output, numbers):
-    command = "show switch stack-ports summary"
+# Returns {(switch, port): row}, or None when the table
+# cannot be read.
+def read_stack_ports(output):
     lines = stack_lines(output)
     start = next(
         (i for i, line in enumerate(lines) if re.match(r"\d+/", line)),
@@ -600,6 +600,18 @@ def check_stack_ports(output, numbers):
     # A row that cannot be read, or a port listed twice,
     # leaves fewer ports than rows.
     if header not in STACK_PORT_HEADERS or not rows or len(ports) != len(rows):
+        return None
+
+    return ports
+
+
+# A single switch has no stack cables, so only the layout of
+# its table is checked, not the values.
+def check_stack_ports(output, numbers):
+    command = "show switch stack-ports summary"
+    ports = read_stack_ports(output)
+
+    if ports is None:
         return [f"{command} not readable"], []
 
     if not numbers:
@@ -670,10 +682,9 @@ def check_neighbors(output, numbers):
     return issues, []
 
 
-def check_ring(output, numbers):
-    if len(set(numbers)) < 2:
-        return [], []
-
+# Returns the ring configuration, or None when the output
+# cannot be read.
+def read_ring(output):
     rows = [
         re.fullmatch(
             r"Stack Ring (Speed|Configuration|Protocol)\s*:\s*(\S.*)", line
@@ -683,12 +694,269 @@ def check_ring(output, numbers):
     values = [row[2] for row in rows if row and row[1] == "Configuration"]
 
     if not all(rows) or len(values) != 1:
+        return None
+
+    return values[0]
+
+
+def check_ring(output, numbers):
+    if len(set(numbers)) < 2:
+        return [], []
+
+    value = read_ring(output)
+
+    if value is None:
         return ["show switch stack-ring speed not readable"], []
 
-    if values[0] != "Full":
-        return [f"Stack ring configuration is {values[0]}"], []
+    if value != "Full":
+        return [f"Stack ring configuration is {value}"], []
 
     return [], []
+
+
+# ---- Facts shown on screen
+
+# Facts are for the operator to read. They never add a
+# finding or change a status, and anything that cannot be
+# read is "Unknown". They are read only from the commands
+# named here, never from the configs.
+
+UPTIME_PART = r"\d{1,4} (?:year|week|day|hour|minute)s?"
+UPTIME = UPTIME_PART + r"(?:, " + UPTIME_PART + r"){0,4}"
+
+MAC = r"(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}"
+
+
+def one_value(lines, pattern):
+    """The value of the lines that match, if they all agree."""
+
+    matches = (re.fullmatch(pattern, line) for line in lines)
+    values = {match[1] for match in matches if match}
+
+    return values.pop() if len(values) == 1 else "Unknown"
+
+
+def unique(pairs):
+    """A dict without the keys that have two different values."""
+
+    found = {}
+
+    for key, value in pairs:
+        found.setdefault(key, set()).add(value)
+
+    return {
+        key: values.pop()
+        for key, values in found.items()
+        if len(values) == 1
+    }
+
+
+def read_roles(output):
+    """{switch number: role} from "show switch"."""
+
+    matches = (
+        re.match(r"\*?[ \t]*(\d{1,3})[ \t]+(\S+)\s+" + MAC + r"\s", line)
+        for line in stack_lines(output)
+    )
+
+    return unique((int(m[1]), m[2]) for m in matches if m)
+
+
+def read_hardware(output):
+    """{switch number: (model, serial)} from "show platform"."""
+
+    lines = stack_lines(output)
+    header = (
+        r"Switch\s+Ports\s+Model\s+Serial No\.\s+MAC address\s+"
+        r"Hw Ver\.\s+Sw Ver\."
+    )
+    start = next(
+        (i for i, line in enumerate(lines) if re.fullmatch(header, line)),
+        len(lines)
+    )
+    found = []
+
+    for line in lines[start + 1:]:
+
+        # Some releases print another table underneath.
+        if line.startswith("Switch/Stack Mac"):
+            break
+
+        row = re.fullmatch(
+            r"\*?[ \t]*(\d{1,3})\s+\d+\s+(\S+)\s+(\S+)\s+" + MAC +
+            r"\s+\S+\s+\S+",
+            line
+        )
+
+        if row:
+            found.append((int(row[1]), (row[2], row[3])))
+
+    return unique(found)
+
+
+def read_free_flash(output):
+    """{flash name: free bytes} from "show file systems"."""
+
+    lines = stack_lines(output)
+
+    if not any(
+        re.fullmatch(r"Size\(b\)\s+Free\(b\)\s+Type\s+Flags\s+Prefixes", line)
+        for line in lines
+    ):
+        return {}
+
+    found = []
+
+    for line in lines:
+        row = re.fullmatch(
+            r"\*?[ \t]*\d{1,19}\s+(\d{1,19})\s+disk\s+\S+\s+(.+)", line
+        )
+
+        if row:
+            found += [
+                (name, int(row[1]))
+                for name in row[2].split()
+                if re.fullmatch(FLASH_NAME, name)
+            ]
+
+    return unique(found)
+
+
+def member_flash(free, number, members):
+    """Free bytes on the flash of one member, or None."""
+
+    if f"flash-{number}:" in free:
+        return free[f"flash-{number}:"]
+
+    # Only a single switch is sure to own an unnumbered flash.
+    if [n for n, _ in members] != [number] or any(
+        name.startswith("flash-") for name in free
+    ):
+        return None
+
+    return free.get("flash:", free.get("bootflash:"))
+
+
+# The same rules and words as read_interfaces and get_section
+# in compare_runs.py. Log messages are not removed, so one in
+# this table makes it unreadable.
+INTERFACE_HEADER = (
+    r"(?m)^Interface\s+IP-Address\s+OK\?\s+Method\s+Status\s+Protocol[ \t]*$"
+)
+INTERFACE_ROW = r"(\S+)\s+\S+\s+(?:YES|NO)\s+\S+\s+(\S.*?)\s+(\S+)\s*"
+INTERFACE_STATUS = {"up", "down", "administratively down"}
+INTERFACE_PROTOCOL = {"up", "down"}
+
+
+def read_interfaces(text):
+    """[(status, protocol)] of each interface, or None."""
+
+    command = "show ip interface brief"
+    heading = r"(?im)" + HEADING + re.escape(command) + HEADING_END
+
+    # Missing, or collected twice.
+    if len(re.findall(heading, text)) != 1:
+        return None
+
+    output = get_command(text, command)
+    header = re.search(INTERFACE_HEADER, output)
+
+    if not header or output[:header.start()].strip():
+        return None
+
+    rows = [
+        re.fullmatch(INTERFACE_ROW, line)
+        for line in output[header.end():].splitlines()
+        if line.strip()
+    ]
+
+    # No rows, a row that cannot be read, or a name twice.
+    if not rows or not all(rows) or len({row[1] for row in rows}) != len(rows):
+        return None
+
+    states = [(row[2], row[3]) for row in rows]
+
+    if any(
+        status not in INTERFACE_STATUS or protocol not in INTERFACE_PROTOCOL
+        for status, protocol in states
+    ):
+        return None
+
+    return states
+
+
+def get_facts(text, members):
+    """The lines of facts about one collected switch."""
+
+    version = stack_lines(get_command(text, "show version") or "")
+    uptime = one_value(version, r"\S+ uptime is (.+)")
+
+    if not re.fullmatch(UPTIME, uptime):
+        uptime = "Unknown"
+
+    facts = [
+        f"Uptime: {uptime}",
+        "Last reload reason: " +
+        one_value(version, r"Last reload reason:\s*(.+)")
+    ]
+
+    roles = read_roles(get_command(text, "show switch") or "")
+    hardware = read_hardware(get_command(text, "show platform") or "")
+    free = read_free_flash(get_command(text, "show file systems") or "")
+    states = unique(members)
+    numbers = sorted({number for number, _ in members} | set(hardware))
+
+    if not numbers:
+        facts.append("Members: Unknown")
+
+    for number in numbers:
+        state = states.get(number, "unreadable")
+
+        if state == "unreadable":
+            state = "Unknown"
+
+        model, serial = hardware.get(number, ("Unknown", "Unknown"))
+        size = member_flash(free, number, members)
+
+        # Rounded down, so too little never looks like enough.
+        space = "Unknown" if size is None else (
+            f"{size // 10**9}.{size % 10**9 // 10**7:02d} GB ({size} bytes)"
+        )
+
+        role = roles.get(number, "Unknown")
+
+        facts += [
+            f"Member {number}: role {role}, state {state}",
+            f"  model {model}, serial {serial}",
+            f"  free flash {space}"
+        ]
+
+    ports = read_stack_ports(
+        get_command(text, "show switch stack-ports summary") or ""
+    )
+
+    if ports is None:
+        facts.append("Stack ports: Unknown")
+    else:
+        for (number, port), row in sorted(ports.items()):
+            status, neighbor, link, active, sync, loopback = row.groups()[2:]
+            facts.append(
+                f"Stack port {number}/{port}: {status}, neighbor {neighbor}, "
+                f"link OK {link}, link active {active}, sync OK {sync}, "
+                f"loopback {loopback}"
+            )
+
+    interfaces = read_interfaces(text)
+
+    if interfaces is None:
+        facts.append("Interfaces up: Unknown")
+    else:
+        facts.append(
+            f"Interfaces up: {interfaces.count(('up', 'up'))} of "
+            f"{len(interfaces)} (up = status up and protocol up)"
+        )
+
+    return facts
 
 
 # ---- Analyze one collected file
@@ -815,7 +1083,17 @@ def analyze(file):
     else:
         status = "BASIC PASS"
 
-    return version, stack_status, mode, status, issues + notes
+    # The ring is only checked on a stack.
+    if len(set(numbers)) > 1:
+        ring = read_ring(
+            get_command(text, "show switch stack-ring speed") or ""
+        ) or "Unknown"
+    else:
+        ring = "n/a" if numbers else "Unknown"
+
+    screen = (ring, get_facts(text, members))
+
+    return version, stack_status, mode, status, issues + notes, screen
 
 # ---- Build one row for each switch
 
@@ -833,12 +1111,16 @@ for name in inventory or []:
 
 rows = []
 
+# For each row, in the same order: the findings as a list,
+# the ring and the facts. They are not written to the CSV.
+screens = []
+
 for hostname in hostnames:
 
     file = collected.get(hostname)
 
     if file:
-        version, stack_status, mode, status, issues = (
+        version, stack_status, mode, status, issues, screen = (
             analyze(file)
         )
 
@@ -855,6 +1137,7 @@ for hostname in hostnames:
             f"No file in run {run.name}"
             if run else "No collection run found"
         ]
+        screen = ("Unknown", ["Unknown (not collected)"])
 
     sharing = same_file.get(hostname.casefold(), [])
 
@@ -890,6 +1173,7 @@ for hostname in hostnames:
         "Findings": "; ".join(issues),
         "Source File": str(file) if file else ""
     })
+    screens.append((issues, *screen))
 
 # A row without a hostname cannot be collected. It is still
 # listed, so a switch is not silently left out.
@@ -903,6 +1187,9 @@ for line in blank_lines:
         "Findings": f"Blank hostname in devices.csv line {line}",
         "Source File": ""
     })
+    screens.append((
+        [rows[-1]["Findings"]], "Unknown", ["Unknown (not collected)"]
+    ))
 
 # ---- Save the report as a CSV
 
@@ -939,26 +1226,131 @@ try:
 finally:
     partial.unlink(missing_ok=True)
 
-# ---- Display a quick summary
+# ---- Display the results
+
+# Only plain ASCII is printed, so that nothing from a switch
+# or from devices.csv can upset the console.
+WIDTH = 100
+
+# Table columns and their widths. Long values wrap inside
+# their own column.
+COLUMNS = (
+    ("Hostname", 26),
+    ("Version", 12),
+    ("Stack", 11),
+    ("Boot", 7),
+    ("Ring", 7),
+    ("Status", 13),
+    ("Findings", 8)
+)
+
+
+def shown_as(match):
+    """Control characters as "?", others by their code point."""
+
+    code = ord(match[0])
+
+    return "?" if code < 128 else f"<U+{code:04X}>"
+
+
+def printable(value):
+    return re.sub(r"[^ -~]", shown_as, str(value))
+
+
+def wrapped(value, width, first="", rest=""):
+    """Lines no wider than width. Nothing is cut off."""
+
+    return textwrap.wrap(
+        printable(value),
+        width=width,
+        initial_indent=first,
+        subsequent_indent=rest,
+        break_on_hyphens=False
+    ) or [first.rstrip()]
+
+
+def say(value, first="", rest=""):
+    print("\n".join(wrapped(value, WIDTH, first, rest)))
+
+
+def table_row(mark, values):
+    cells = [
+        wrapped(value, width)
+        for value, (_, width) in zip(values, COLUMNS)
+    ]
+
+    for line in range(max(map(len, cells))):
+        text = "  ".join(
+            (cell[line] if line < len(cell) else "").ljust(width)
+            for cell, (_, width) in zip(cells, COLUMNS)
+        )
+        # Marked, so the rest of a long value is never
+        # mistaken for the row of another switch.
+        print(f"{mark if line == 0 else '..'} {text}".rstrip())
+
+
+def label(row):
+    name = row["Hostname"]
+
+    # A name of spaces only would not show.
+    return name if name.strip() else f'"{name}"'
+
+
+def mark(row):
+    attention = ("REVIEW", "NOT COLLECTED")
+
+    return "!!" if row["Basic Status"] in attention else "  "
+
 
 print("\nCISCO UPGRADE PREFLIGHT SUMMARY")
-print("=" * 45)
-print(f"Collection run: {run.name if run else 'none found'}")
+print("=" * WIDTH)
+say(f"Collection run: {run.name if run else 'none found'}")
+say(f"Target version: {TARGET_VERSION}")
 
 if inventory is None:
-    print(
+    say(
         "WARNING: devices.csv not found. Missing switches "
         "cannot be listed, so nothing can pass."
     )
 
-for row in rows:
-    print(
-        f"{row['Hostname']}: "
-        f"{row['IOS-XE Version']} | "
-        f"{row['Stack Members']} | "
-        f"{row['Boot Mode']} | "
-        f"{row['Basic Status']}"
-    )
+print(
+    "\nSUMMARY   (!! = REVIEW or NOT COLLECTED, "
+    ".. = line above continued)"
+)
+table_row("  ", [title for title, _ in COLUMNS])
+table_row("  ", ["-" * width for _, width in COLUMNS])
+
+for row, (issues, ring, _) in zip(rows, screens):
+    table_row(mark(row), [
+        label(row),
+        row["IOS-XE Version"],
+        row["Stack Members"],
+        row["Boot Mode"],
+        ring,
+        row["Basic Status"],
+        sum(not issue.startswith("Note: ") for issue in issues)
+    ])
+
+print("\nDETAILS")
+
+for row, (issues, _, facts) in zip(rows, screens):
+    print("-" * WIDTH)
+    say(f"{label(row)}: {row['Basic Status']}", f"{mark(row)} ", "   ")
+
+    findings = [i for i in issues if not i.startswith("Note: ")]
+    notes = [i for i in issues if i.startswith("Note: ")]
+
+    for title, items in (("Findings", findings), ("Notes", notes)):
+        print(f"  {title}:" if items else f"  {title}: none")
+
+        for item in items:
+            say(item, "    - ", "      ")
+
+    print("  Facts:")
+
+    for fact in facts:
+        indent = " " * (4 + len(fact) - len(fact.lstrip()))
+        say(fact.lstrip(), indent, indent + "  ")
 
 not_collected = sum(
     1 for row in rows
@@ -967,4 +1359,5 @@ not_collected = sum(
 
 print(f"\nDevices analyzed: {len(rows) - not_collected}")
 print(f"Not collected: {not_collected}")
-print(f"Report saved: {REPORT}")
+# The path is not wrapped, so that it can be copied.
+print(f"Report saved: {printable(REPORT)}")

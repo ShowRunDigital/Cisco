@@ -1166,5 +1166,468 @@ class SingleSwitchLinkTests(ReportCase):
                 self.assertReview(self.single(**{PORTS: output}), word)
 
 
+RULE = "-" * 100
+
+
+class TerminalCase(ReportCase):
+    def summary_lines(self):
+        """The lines of the summary table, without its headings."""
+        table = self.stdout.split("\nSUMMARY", 1)[1].split("\nDETAILS", 1)[0]
+        return [line for line in table.splitlines()[3:] if line]
+
+    def block(self, name):
+        """The details printed for one switch."""
+        details = self.stdout.split("\nDevices analyzed:", 1)[0]
+        found = [
+            part
+            for part in details.split(RULE + "\n")[1:]
+            if part[3:].startswith(f"{name}: ")
+        ]
+        self.assertEqual(len(found), 1, self.stdout)
+        return found[0]
+
+    def facts(self, name="SW-1"):
+        block = self.block(name)
+        self.assertIn("  Facts:\n", block)
+        lines = block.split("  Facts:\n", 1)[1].splitlines()
+        return [line.strip() for line in lines if line.strip()]
+
+    def assertFits(self):
+        """Every line but the report path fits in 100 columns."""
+        lines = self.stdout.splitlines()
+        self.assertGreater(len(lines), 5, self.stdout)
+        for line in lines:
+            if not line.startswith("Report saved: "):
+                self.assertLessEqual(len(line), 100, line)
+
+
+class TerminalLayoutTests(TerminalCase):
+    def test_parts_are_printed_in_order(self):
+        self.row_for()
+        places = [
+            self.stdout.index(text)
+            for text in (
+                f"Collection run: {NEW_RUN}",
+                "Target version: 17.15.6",
+                "\nSUMMARY",
+                "\nDETAILS",
+                "SW-1: ON TARGET",
+                "Devices analyzed: 1",
+                "Not collected: 0",
+                "Report saved: ",
+            )
+        ]
+        self.assertEqual(places, sorted(places), self.stdout)
+        self.assertFits()
+
+    def test_warning_comes_before_the_table(self):
+        self.collect("SW-1")
+        self.report()
+        warning = self.stdout.index("WARNING: devices.csv not found")
+        self.assertLess(warning, self.stdout.index("\nSUMMARY"))
+
+    def test_summary_has_one_marked_row_for_each_switch(self):
+        review = healthy_outputs()
+        review[RING] = review[RING].replace("Full", "Half")
+        self.inventory("SW-1", "SW-2", "SW-3", "")
+        self.collect("SW-1")
+        self.collect("SW-2", review)
+        self.report()
+        self.assertEqual(
+            [" ".join(line.split()) for line in self.summary_lines()],
+            [
+                "SW-1 17.15.06 2/2 Ready INSTALL Full ON TARGET 0",
+                "!! SW-2 17.15.06 2/2 Ready INSTALL Half REVIEW 1",
+                "!! SW-3 Unknown Unknown Unknown Unknown NOT COLLECTED 1",
+                (
+                    "!! (blank hostname, line 5) Unknown Unknown Unknown Unknown "
+                    "NOT COLLECTED 1"
+                ),
+            ],
+        )
+        self.assertFits()
+
+    def test_ring_of_a_single_switch_is_not_applicable(self):
+        self.row_for(
+            show_version=fixture("SYNTHETIC_show_version_install_single.txt"),
+            show_switch=fixture("SYNTHETIC_show_switch_single.txt"),
+        )
+        self.assertIn(" n/a ", self.summary_lines()[0])
+
+    def test_unreadable_ring_is_unknown(self):
+        self.row_for(**{RING: "something unexpected\n"})
+        self.assertIn(" Unknown ", self.summary_lines()[0])
+
+    def test_notes_are_listed_apart_and_not_counted(self):
+        row = self.row_for(show_file_systems=fixture("show_file_systems_single.txt"))
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(self.summary_lines()[0].split()[-1], "0")
+        block = " ".join(self.block("SW-1").split())
+        self.assertIn(f"Findings: none Notes: - {row['Findings']} Facts:", block)
+
+    def test_every_finding_is_listed_in_full(self):
+        row = self.row_for(show_switch="", show_boot="x\n", show_file_systems="x\n")
+        findings = row["Findings"].split("; ")
+        self.assertGreater(len(findings), 3, row)
+        block = self.block("SW-1")
+        listed = block.split("  Findings:\n", 1)[1].split("  Notes:", 1)[0]
+        items = [" ".join(part.split()) for part in listed.split("    - ")[1:]]
+        self.assertEqual(items, findings)
+        self.assertEqual(self.summary_lines()[0].split()[-1], str(len(findings)))
+
+    def test_long_hostname_and_version_wrap_without_loss(self):
+        name = "SW-" + "abcdefghij" * 12
+        version = "BLD_" + "0123456789" * 12
+        outputs = healthy_outputs()
+        outputs["show version"] = outputs["show version"].replace("17.15.06", version)
+        self.inventory(name)
+        self.collect(name, outputs)
+        self.assertEqual(self.report()[name]["IOS-XE Version"], version)
+        self.assertFits()
+        table = self.summary_lines()
+        self.assertEqual("".join(line[3:29].strip() for line in table), name)
+        self.assertEqual("".join(line[31:43].strip() for line in table), version)
+        # The other columns stay in place on the first line.
+        self.assertEqual(table[0][45:56].strip(), "2/2 Ready")
+        self.assertEqual(table[0][76:89].strip(), "REVIEW")
+        details = self.stdout.split("\nDETAILS", 1)[1]
+        self.assertIn(name, "".join(details.split()))
+
+    def test_wrapped_table_lines_are_marked_as_continuations(self):
+        # The tail of this name reads like the row of another switch.
+        name = "core stack building seven SW-9 ON TARGET"
+        passing = "core stack building eight SW-8 ON TARGET"
+        self.inventory(passing, name)
+        self.collect(passing)
+        self.report()
+        table = self.summary_lines()
+        self.assertEqual(
+            [line[:3] for line in table], ["   ", ".. ", "!! ", ".. "], table
+        )
+        self.assertEqual(table[1], ".. SW-8 ON TARGET")
+        self.assertEqual(table[3], ".. SW-9 ON TARGET")
+        self.assertIn(".. = line above continued", self.stdout)
+        self.assertFits()
+
+    def test_non_ascii_hostnames_stay_distinct(self):
+        names = ["SW-\u00e9", "SW-\u00e8", "SW-\U0001f600"]
+        self.inventory(*names)
+        rows = self.report()
+        self.assertEqual(sorted(rows), sorted(names))
+        self.assertTrue(self.stdout.isascii(), self.stdout)
+        shown = ["SW-<U+00E9>", "SW-<U+00E8>", "SW-<U+1F600>"]
+        self.assertEqual([line.split()[1] for line in self.summary_lines()], shown)
+        for name in shown:
+            self.assertIn("Unknown (not collected)", self.block(name))
+
+    def test_only_plain_ascii_is_printed(self):
+        (self.base / "devices.csv").write_text(
+            "hostname,ip\nSW-1,192.0.2.10\nSW-é\x1b[31m\t☃,192.0.2.11\n",
+            encoding="utf-8",
+        )
+        outputs = healthy_outputs()
+        outputs["show version"] += "Last reload reason: café\x1b[2J\x07 ☃\n"
+        outputs["show switch"] = outputs["show switch"].replace("Ready", "Réady\x1b")
+        self.collect("SW-1", outputs)
+        done = subprocess.run(
+            [sys.executable, str(self.base / "preflight_report.py")],
+            capture_output=True,
+            check=False,
+            env=os.environ | {"PYTHONIOENCODING": "ascii:strict"},
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(set(done.stdout) - set(range(32, 127)) - {10, 13}, set())
+        self.assertIn(b"SW-<U+00E9>?[31m?<U+2603>", done.stdout)
+        self.assertIn(b"caf<U+00E9>?[2J? <U+2603>", done.stdout)
+
+    def test_config_content_is_never_printed(self):
+        outputs = healthy_outputs()
+        secret = "SECRETVALUE"
+        config = (
+            f"hostname switch\nusername admin secret 9 {secret}\n"
+            f"switch uptime is {secret}\nLast reload reason: {secret}\n"
+        )
+        outputs["show running-config"] = config
+        outputs["show startup-config"] = config
+        self.inventory("SW-1")
+        self.collect("SW-1", outputs)
+        self.report()
+        self.assertIn("Facts:", self.stdout)
+        self.assertNotIn(secret, self.stdout)
+
+
+class FactTests(TerminalCase):
+    def test_member_facts_from_captured_output(self):
+        self.row_for()
+        facts = self.facts()
+        for member, role, serial, free in (
+            (1, "Active", "SER00000008", "4.83 GB (4835155968 bytes)"),
+            (2, "Standby", "SER00000009", "3.94 GB (3943694336 bytes)"),
+        ):
+            start = facts.index(f"Member {member}: role {role}, state Ready")
+            self.assertEqual(
+                facts[start + 1 : start + 3],
+                [f"model C9300-48P, serial {serial}", f"free flash {free}"],
+            )
+
+    def test_uptime_and_reload_reason_from_captured_output(self):
+        for name, uptime, reason in (
+            ("show_version_c9300_bundle.txt", "19 minutes", "Reload Command"),
+            (
+                "show_version_c3650_two_member.txt",
+                "1 year, 51 weeks, 2 days, 41 minutes",
+                "Reload command",
+            ),
+        ):
+            with self.subTest(name=name):
+                self.row_for(show_version=fixture(name))
+                self.assertIn(f"Uptime: {uptime}", self.facts())
+                self.assertIn(f"Last reload reason: {reason}", self.facts())
+
+    def test_stack_ports_are_listed(self):
+        self.row_for(**{PORTS: ONE_LINE_HEADER + PULLED_ROWS})
+        self.assertIn(
+            "Stack port 1/2: Absent, neighbor None, link OK No, link active No, "
+            "sync OK No, loopback No",
+            self.facts(),
+        )
+        self.assertEqual(
+            sum(line.startswith("Stack port ") for line in self.facts()), 4
+        )
+
+    def test_single_unnumbered_flash_belongs_to_the_single_switch(self):
+        self.row_for(
+            show_switch=fixture("SYNTHETIC_show_switch_single.txt"),
+            show_file_systems=fixture("show_file_systems_single.txt"),
+        )
+        self.assertIn("free flash 9.93 GB (9936510976 bytes)", self.facts())
+
+    def test_unnumbered_flash_is_not_given_to_a_second_switch(self):
+        # show platform lists a switch that show switch does not.
+        self.row_for(
+            show_switch=fixture("SYNTHETIC_show_switch_single.txt"),
+            show_file_systems=fixture("show_file_systems_single.txt"),
+        )
+        facts = self.facts()
+        start = facts.index("Member 2: role Unknown, state Unknown")
+        self.assertEqual(facts[start + 2], "free flash Unknown")
+        self.assertEqual(facts.count("free flash 9.93 GB (9936510976 bytes)"), 1)
+
+    def test_unnumbered_flash_is_not_given_to_a_stack_member(self):
+        self.row_for(show_file_systems=fixture("show_file_systems_single.txt"))
+        self.assertEqual(self.facts().count("free flash Unknown"), 2)
+
+    def test_low_free_flash_is_not_rounded_up(self):
+        text = changed(
+            fixture("show_file_systems_9300_stack.txt"), "3943694336", " 999999999"
+        )
+        self.row_for(show_file_systems=text)
+        self.assertIn("free flash 0.99 GB (999999999 bytes)", self.facts())
+
+    def test_unreadable_sections_give_unknown(self):
+        self.row_for(
+            show_version="x\n",
+            show_platform="x\n",
+            show_file_systems="x\n",
+            **{PORTS: "x\n"},
+        )
+        facts = self.facts()
+        for line in (
+            "Uptime: Unknown",
+            "Last reload reason: Unknown",
+            "model Unknown, serial Unknown",
+            "free flash Unknown",
+            "Stack ports: Unknown",
+        ):
+            self.assertIn(line, facts)
+
+    def test_conflicting_uptime_and_reload_reason_are_unknown(self):
+        self.row_for(
+            show_version=fixture("SYNTHETIC_show_version_install_stack.txt")
+            + "switch uptime is 3 days\n"
+            + "Last reload reason: Reload Command\n"
+            + "Last reload reason: Power Failure\n"
+        )
+        self.assertIn("Uptime: Unknown", self.facts())
+        self.assertIn("Last reload reason: Unknown", self.facts())
+
+    def test_conflicting_member_role_is_unknown(self):
+        row = " 2       Standby  0000.5e00.5305     1      V02     Ready"
+        text = changed(
+            fixture("show_switch_healthy.txt"),
+            row,
+            row.replace("Standby", "Member ") + "\n" + row,
+        )
+        self.row_for(show_switch=text)
+        self.assertIn("Member 2: role Unknown, state Ready", self.facts())
+
+    def test_conflicting_member_state_is_unknown(self):
+        row = " 2       Standby  0000.5e00.5305     1      V02     Ready"
+        text = changed(
+            fixture("show_switch_healthy.txt"),
+            row,
+            row.replace("Ready", "Removed") + "\n" + row,
+        )
+        self.row_for(show_switch=text)
+        self.assertIn("Member 2: role Standby, state Unknown", self.facts())
+
+    def test_conflicting_model_and_serial_are_unknown(self):
+        row = (
+            " 2       65     C9300-48P             SER00000009  "
+            "0000.5e00.5308  V03           16.12.4"
+        )
+        text = changed(
+            fixture("show_platform.txt"),
+            row,
+            row.replace("SER00000009", "SER00000010") + "\n" + row,
+        )
+        self.row_for(show_platform=text)
+        facts = self.facts()
+        start = facts.index("Member 2: role Standby, state Ready")
+        self.assertEqual(facts[start + 1], "model Unknown, serial Unknown")
+
+    def test_conflicting_free_flash_is_unknown(self):
+        row = "   11353980928    3943694336      disk     rw   flash-2: stby-flash:"
+        text = changed(
+            fixture("show_file_systems_9300_stack.txt"),
+            row,
+            row.replace("3943694336", "1111111111") + "\n" + row,
+        )
+        self.row_for(show_file_systems=text)
+        facts = self.facts()
+        start = facts.index("Member 2: role Standby, state Ready")
+        self.assertEqual(facts[start + 2], "free flash Unknown")
+
+    def test_no_member_rows_gives_unknown_members(self):
+        self.row_for(show_switch="x\n", show_platform="x\n")
+        self.assertIn("Members: Unknown", self.facts())
+
+    def test_unreadable_facts_do_not_change_status_or_findings(self):
+        row = self.row_for(
+            show_platform="x\n",
+            show_version=changed(
+                fixture("SYNTHETIC_show_version_install_stack.txt"),
+                "switch uptime is 1 week, 2 days",
+                "switch uptime is " + "9" * 5000,
+            ),
+        )
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(row["Findings"], "")
+        self.assertIn("Uptime: Unknown", self.facts())
+
+    def test_switch_not_collected_has_unknown_facts(self):
+        self.inventory("SW-1")
+        self.report()
+        self.assertEqual(self.facts(), ["Unknown (not collected)"])
+
+
+BRIEF = "show ip interface brief"
+
+
+def interfaces_up(up, total):
+    return f"Interfaces up: {up} of {total} (up = status up and protocol up)"
+
+
+class InterfaceFactTests(TerminalCase):
+    def brief(self):
+        return fixture("SYNTHETIC_show_ip_interface_brief.txt").rstrip("\n")
+
+    def interface_lines(self, output):
+        """Report one host with this output; return its CSV row and facts."""
+        row = self.row_for(**{BRIEF: output})
+        facts = self.facts()
+        return row, [line for line in facts if line.startswith("Interfaces up:")]
+
+    def assertUnknown(self, output):
+        row, lines = self.interface_lines(output)
+        self.assertEqual(lines, ["Interfaces up: Unknown"], output)
+        return row
+
+    def test_interfaces_up_from_the_sample(self):
+        _, lines = self.interface_lines(self.brief())
+        self.assertEqual(lines, [interfaces_up(2, 2)])
+        self.assertFits()
+
+    def test_up_needs_status_up_and_protocol_up(self):
+        more = "".join(
+            f"\nGigabitEthernet1/0/{port}   unassigned      YES unset  {state}"
+            for port, state in enumerate(
+                (
+                    "up                    down",
+                    "down                  up",
+                    "down                  down",
+                    "administratively down down",
+                ),
+                2,
+            )
+        )
+        _, lines = self.interface_lines(self.brief() + more)
+        self.assertEqual(lines, [interfaces_up(2, 6)])
+
+    def test_a_log_message_gives_unknown(self):
+        message = "*Mar  1 00:00:01.000: %LINK-3-UPDOWN: Interface Vlan1, changed"
+        head, first, last = self.brief().split("\n")
+        for output in (
+            f"{message}\n{head}\n{first}\n{last}",
+            f"{head}\n{first}\n{message}\n{last}",
+            f"{head}\n{first}\n{last}\n{message}",
+            f"{head}\n{first}{message}\n{last}",
+        ):
+            with self.subTest(output=output):
+                self.assertUnknown(output)
+
+    def test_a_truncated_table_gives_unknown_and_changes_nothing_else(self):
+        healthy = self.row_for()
+        text = self.brief()
+        head = text.split("\n")[0]
+        down = "\nGigabitEthernet1/0/2   unassigned      YES unset  "
+        for output in (
+            head,
+            head[:40],
+            text[: text.rindex("YES")],
+            text[: text.rindex("up")].rstrip(),
+            text[:-1],
+            text + down + "administratively down",
+            text + down + "down                  do",
+            text + "\n --More-- ",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.assertUnknown(output), healthy)
+
+    def test_unrecognised_or_missing_output_gives_unknown(self):
+        text = self.brief()
+        for output in (
+            "",
+            "x",
+            "% Invalid input detected at '^' marker.",
+            "unexpected line\n" + text,
+            text.replace("up                    up", "up                    odd", 1),
+            text.replace("up                    up", "odd                   up", 1),
+        ):
+            with self.subTest(output=output):
+                self.assertUnknown(output)
+
+    def test_a_missing_command_gives_unknown(self):
+        outputs = healthy_outputs()
+        del outputs[BRIEF]
+        self.inventory("SW-1")
+        self.collect("SW-1", outputs)
+        self.report()
+        self.assertIn("Interfaces up: Unknown", self.facts())
+
+    def test_conflicting_rows_give_unknown(self):
+        text = self.brief()
+        row = text.split("\n")[1]
+        for repeat in (row, row[: row.rindex("up")] + "down"):
+            with self.subTest(repeat=repeat):
+                self.assertUnknown(f"{text}\n{repeat}")
+
+    def test_a_command_collected_twice_gives_unknown(self):
+        bar = "=" * 60
+        second = f"{self.brief()}\n{bar}\nCOMMAND: {BRIEF}\n{bar}\n{self.brief()}"
+        self.assertUnknown(second)
+
+
 if __name__ == "__main__":
     unittest.main()
