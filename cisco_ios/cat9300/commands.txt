@@ -1,10 +1,120 @@
 # Cisco IOS-XE Upgrade Preflight
+# Pre-upgrade collection for Catalyst 9300 StackWise stacks.
+#
+# SECRETS: the output includes the running and startup config,
+# so the collected files hold secrets. Restrict access to them.
+#
+# The login needs privilege 15: the collector does not run
+# "enable".
+
+# Software, boot, storage and logs
 show version
-show inventory
-show switch
 show boot
 show install summary
-show redundancy
-show platform
-show ip interface brief
+show romvar
 show file systems
+show reload history
+show logging
+show logging onboard switch active uptime detail
+
+# Hardware and environment
+show inventory
+show module
+show environment all
+
+# Stack and redundancy
+show switch
+show switch detail
+show switch neighbors
+show switch stack-ring speed
+show switch stack-ports summary
+show switch stack-ports detail
+show redundancy
+
+# Clock, CPU, memory and platform
+show clock
+show processes cpu sorted
+show processes cpu history
+show processes memory sorted
+show platform
+show platform resources
+show platform software status control-processor brief
+
+# Interfaces and neighbors
+show ip interface brief
+show cdp neighbors
+show cdp neighbors detail
+show interfaces status
+show interfaces counters errors
+show interfaces trunk
+
+# Layer 2
+show vlan brief
+show spanning-tree summary totals
+show spanning-tree inconsistentports
+show etherchannel summary
+show errdisable recovery
+
+# Tables
+show mac address-table
+show ip arp
+show ip route summary
+
+# Licensing, management and security
+show license summary
+show license status
+show sdm prefer
+show ntp status
+show ntp associations
+show crypto pki certificates
+show ip ssh
+show crypto entropy status
+
+# ------------------------------------------------------------
+# OPTIONAL: remove the "#" only if the feature is used.
+# Empty or error output makes the report flag the switch.
+# ------------------------------------------------------------
+
+# Power and optics
+# show power inline
+# show interfaces transceiver
+# show stack-power
+# show stack-power detail
+
+# Prints nothing on a healthy switch. The port state is already
+# in "show interfaces status" above.
+# show interfaces status err-disabled
+
+# Neighbors and routing
+# show lldp neighbors detail
+# show ip route
+# show ip protocols
+# show ip ospf neighbor
+# show ip eigrp neighbors
+# show ip bgp summary
+# show isis neighbors
+# show bfd neighbors details
+# show standby brief
+# show vrrp brief
+
+# Multicast
+# show ip igmp snooping groups
+# show ip mroute
+# show ip pim neighbor
+
+# Layer 2, access and security
+# show vtp status
+# show aaa servers
+# show access-session
+# show udld
+# show ip dhcp snooping statistics
+# show device-tracking database
+
+# ------------------------------------------------------------
+# Configuration: KEEP THESE TWO LAST. Add new commands above.
+# The report reads the first heading that matches a command,
+# so config text shaped like a heading could otherwise replace
+# that command's real results.
+# ------------------------------------------------------------
+show running-config
+show startup-config
