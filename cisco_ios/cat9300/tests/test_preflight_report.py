@@ -80,9 +80,6 @@ def healthy_outputs():
         "show file systems": fixture("show_file_systems_9300_stack.txt"),
         "show crypto entropy status": fixture("show_crypto_entropy_status_c9300.txt"),
         "show environment all": fixture("SYNTHETIC_show_environment_all_stack.txt"),
-        "show interfaces counters errors": fixture(
-            "SYNTHETIC_show_interfaces_counters_errors.txt"
-        ),
     }
 
 
@@ -96,6 +93,9 @@ def collection(outputs):
 
 
 class ReportCase(unittest.TestCase):
+    # Options given to every run of the report.
+    ARGUMENTS = ()
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -120,9 +120,10 @@ class ReportCase(unittest.TestCase):
         path.write_text(collection(outputs or healthy_outputs()), encoding="utf-8")
         return path
 
-    def run_report(self):
+    def run_report(self, *arguments):
+        script = str(self.base / "preflight_report.py")
         return subprocess.run(
-            [sys.executable, str(self.base / "preflight_report.py")],
+            [sys.executable, script, *self.ARGUMENTS, *arguments],
             capture_output=True,
             check=False,
             text=True,
@@ -379,6 +380,8 @@ class StaleReportTests(ReportCase):
     def test_crash_while_writing_leaves_no_report(self):
         summary = self.passing_report()
         with (
+            # Not the arguments of the test runner.
+            mock.patch("sys.argv", ["preflight_report.py"]),
             mock.patch("csv.DictWriter.writerows", side_effect=OSError("disk full")),
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaisesRegex(OSError, "disk full"),
@@ -1175,6 +1178,10 @@ RULE = "-" * 100
 
 
 class TerminalCase(ReportCase):
+    """Tests of everything printed for each switch."""
+
+    ARGUMENTS = ("--details",)
+
     def summary_lines(self):
         """The lines of the summary table, without its headings."""
         table = self.stdout.split("\nSUMMARY", 1)[1].split("\nDETAILS", 1)[0]
@@ -1335,7 +1342,7 @@ class TerminalLayoutTests(TerminalCase):
         outputs["show switch"] = outputs["show switch"].replace("Ready", "Réady\x1b")
         self.collect("SW-1", outputs)
         done = subprocess.run(
-            [sys.executable, str(self.base / "preflight_report.py")],
+            [sys.executable, str(self.base / "preflight_report.py"), "--details"],
             capture_output=True,
             check=False,
             env=os.environ | {"PYTHONIOENCODING": "ascii:strict"},
@@ -2066,81 +2073,177 @@ class EnvironmentTests(HardwareCase):
                 self.assertOnly(output, "Fan 2/3: State NOT OK")
 
 
-def counters(port, column, value):
-    """The healthy counters with one value changed."""
-    lines = fixture("SYNTHETIC_show_interfaces_counters_errors.txt").split("\n")
-    header = next(i for i, x in enumerate(lines) if column in x.split())
-    place = lines[header].split().index(column)
-    row = next(i for i in range(header, len(lines)) if lines[i].split()[0] == port)
-    cells = lines[row].split()
-    cells[place] = str(value)
-    lines[row] = "  ".join(cells)
-    return "\n".join(lines)
-
-
 class CounterTests(HardwareCase):
-    def assertNotes(self, row, *notes):
-        self.assertEqual(row["Basic Status"], "ON TARGET", row)
-        self.assertEqual(row["Findings"], "; ".join(notes))
-        self.assertEqual(self.summary_lines()[0].split()[-1], "0")
+    """Interface error counters are collected but not judged."""
 
-    def test_zero_counters_give_no_note(self):
-        healthy = fixture("SYNTHETIC_show_interfaces_counters_errors.txt")
-        self.assertPasses(self.with_output(COUNTERS, healthy))
-
-    def test_every_counter_is_noted(self):
-        columns = (
-            *("Align-Err", "FCS-Err", "Xmit-Err", "Rcv-Err"),
-            *("UnderSize", "OutDiscards", "Single-Col", "Multi-Col"),
-            *("Late-Col", "Excess-Col", "Carri-Sen", "Runts", "OverSize"),
-        )
-        for column in columns:
-            with self.subTest(column=column):
-                row = self.with_output(COUNTERS, counters("Gi1/0/2", column, 7))
-                self.assertNotes(row, f"Note: Gi1/0/2: {column} 7")
-
-    def test_one_note_for_each_port(self):
-        output = counters("Gi1/0/1", "FCS-Err", 12)
-        lines = output.split("\n")
-        lines = [
-            re.sub(r"0$", "3", x) if x.startswith(("Gi1/0/1", "Gi2/0/1")) else x
-            for x in lines
-        ]
-        row = self.with_output(COUNTERS, "\n".join(lines))
-        self.assertNotes(
-            row,
-            "Note: Gi1/0/1: FCS-Err 12, OutDiscards 3, Runts 3, OverSize 3",
-            "Note: Gi2/0/1: OutDiscards 3, Runts 3, OverSize 3",
-        )
-
-    def test_unreadable_output_is_a_note(self):
-        text = fixture("SYNTHETIC_show_interfaces_counters_errors.txt")
+    def test_counter_output_gives_no_finding_or_note(self):
+        table = "Port  Align-Err  FCS-Err  Rcv-Err\n"
         for label, output in (
-            ("placeholder", "something unexpected\n"),
-            ("first table only", text[: text.index("\n\n")]),
-            ("last row missing", text.rstrip().rsplit("\n", 1)[0]),
-            ("short row", text.rstrip()[:-1].rstrip()),
-            ("not a number", text.rstrip()[:-1] + "--"),
-            ("pager", text + "\n --More-- \n"),
-            ("row twice", text.rstrip() + "\n" + text.rstrip().rsplit("\n", 1)[1]),
+            ("errors counted", f"{table}Gi1/0/2  7  12  3\n"),
+            ("cut short", table),
+            ("unrecognised", "something unexpected\n"),
         ):
             with self.subTest(label=label):
-                row = self.with_output(COUNTERS, output)
-                self.assertNotes(row, f"Note: {COUNTERS} not readable")
+                self.assertPasses(self.with_output(COUNTERS, output))
+                self.assertIn("  Notes: none\n", self.block("SW-1"))
 
-    def test_readable_rows_are_still_noted_in_unreadable_output(self):
-        output = counters("Gi1/0/2", "FCS-Err", 5) + "\n --More-- \n"
-        row = self.with_output(COUNTERS, output)
-        self.assertNotes(
-            row,
-            "Note: Gi1/0/2: FCS-Err 5",
-            f"Note: {COUNTERS} not readable",
+    def test_the_command_still_has_to_be_collected(self):
+        row = self.with_output(COUNTERS, None)
+        self.assertReview(row)
+        self.assertEqual(row["Findings"], f"Command missing: '{COUNTERS}'")
+
+
+def squeezed(text):
+    """Printed lines with single spaces, without blank lines."""
+    return [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+
+
+class DefaultOutputTests(ReportCase):
+    HIDDEN = "Notes not shown: {}. Run with --details to see them."
+
+    def top(self):
+        """The lines down to the headings of the table."""
+        return [
+            "CISCO UPGRADE PREFLIGHT SUMMARY",
+            "=" * 100,
+            f"Collection run: {NEW_RUN}",
+            "Target version: 17.15.6",
+            "SUMMARY (!! = REVIEW or NOT COLLECTED, .. = line above continued)",
+            "Hostname Version Stack Boot Ring Status Findings",
+            " ".join("-" * width for width in (26, 12, 11, 7, 7, 13, 8)),
+        ]
+
+    def bottom(self, analyzed, missing):
+        path = self.base.resolve() / "outputs" / "preflight_summary.csv"
+        return [
+            f"Devices analyzed: {analyzed}",
+            f"Not collected: {missing}",
+            f"Report saved: {path}",
+        ]
+
+    def test_passing_switches_get_a_table_row_and_nothing_else(self):
+        self.inventory("SW-1", "SW-2")
+        self.collect("SW-1")
+        self.collect("SW-2")
+        self.report()
+        row = "17.15.06 2/2 Ready INSTALL Full ON TARGET 0"
+        self.assertEqual(
+            squeezed(self.stdout),
+            self.top() + [f"SW-1 {row}", f"SW-2 {row}"] + self.bottom(2, 0),
         )
 
-    def test_missing_command_is_also_noted(self):
-        row = self.with_output(COUNTERS, None)
-        self.assertReview(row, f"Note: {COUNTERS} not readable")
-        self.assertEqual(self.summary_lines()[0].split()[-1], "1")
+    def test_only_switches_needing_attention_get_a_block(self):
+        review = healthy_outputs()
+        review[RING] = review[RING].replace("Full", "Half")
+        self.inventory("SW-1", "SW-2", "SW-3")
+        self.collect("SW-1")
+        self.collect("SW-2", review)
+        self.report()
+        self.assertEqual(
+            squeezed(self.stdout),
+            self.top()
+            + [
+                "SW-1 17.15.06 2/2 Ready INSTALL Full ON TARGET 0",
+                "!! SW-2 17.15.06 2/2 Ready INSTALL Half REVIEW 1",
+                "!! SW-3 Unknown Unknown Unknown Unknown NOT COLLECTED 1",
+                "FINDINGS",
+                "!! SW-2: REVIEW",
+                "- Stack ring configuration is Half",
+                "!! SW-3: NOT COLLECTED",
+                f"- No file in run {NEW_RUN}",
+            ]
+            + self.bottom(2, 1),
+        )
+
+    def test_every_finding_is_printed_in_full(self):
+        names = [f"SW-{'abcdefghij' * 6}-{number}" for number in range(3)]
+        (self.base / "devices.csv").write_text(
+            "hostname,ip\n" + "".join(f"{name},192.0.2.10\n" for name in names),
+            encoding="utf-8",
+        )
+        outputs = healthy_outputs() | {"show boot": "x\n", "show switch": "x\n"}
+        self.collect(names[0], outputs)
+        rows = self.report()
+        found = self.stdout.split("\nFINDINGS\n", 1)[1]
+        found = found.split("\nDevices analyzed:", 1)[0]
+        # Compared without spaces, as a long name is broken to fit.
+        expected = "".join(
+            f"!!{name}:{rows[name]['Basic Status']}"
+            + "".join(f"-{item}" for item in rows[name]["Findings"].split("; "))
+            for name in names
+        )
+        self.assertEqual("".join(found.split()), "".join(expected.split()))
+        for line in self.stdout.splitlines():
+            if not line.startswith("Report saved: "):
+                self.assertLessEqual(len(line), 100, line)
+
+    def test_hidden_notes_are_mentioned_once(self):
+        noted = healthy_outputs()
+        noted["show file systems"] = fixture("show_file_systems_single.txt")
+        review = noted | {RING: noted[RING].replace("Full", "Half")}
+        self.inventory("SW-1", "SW-2")
+        self.collect("SW-1", noted)
+        self.collect("SW-2", review)
+        rows = self.report()
+        for row in rows.values():
+            self.assertIn("Note: free space", row["Findings"])
+        self.assertNotIn("Note: ", self.stdout)
+        self.assertNotIn("free space checked", self.stdout)
+        lines = self.stdout.splitlines()
+        self.assertEqual(
+            [line for line in lines if "--details" in line], [self.HIDDEN.format(2)]
+        )
+
+        done = self.run_report("--details")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count("- Note: free space"), 2)
+        self.assertNotIn("Notes not shown", done.stdout)
+
+    def test_missing_devices_csv_warning_is_still_printed(self):
+        self.collect("SW-1")
+        self.report()
+        warning = self.stdout.index("WARNING: devices.csv not found")
+        self.assertLess(warning, self.stdout.index("\nSUMMARY"))
+        self.assertIn("- devices.csv not found", self.stdout)
+
+    def test_details_does_not_change_the_csv_or_exit_code(self):
+        review = healthy_outputs()
+        review["show file systems"] = fixture("show_file_systems_single.txt")
+        review[RING] = review[RING].replace("Full", "Half")
+        self.inventory("SW-1", "SW-2")
+        self.collect("SW-1", review)
+        summary = self.base / "outputs" / "preflight_summary.csv"
+        written = []
+        for arguments in ((), ("--details",)):
+            done = self.run_report(*arguments)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            written.append(summary.read_bytes())
+        self.assertEqual(written[0], written[1])
+
+
+class ArgumentTests(ReportCase):
+    def old_report(self):
+        self.assertEqual(self.row_for()["Basic Status"], "ON TARGET")
+        summary = self.base / "outputs" / "preflight_summary.csv"
+        summary.write_bytes(b"old report")
+        return summary
+
+    def test_help_describes_details_and_keeps_the_old_report(self):
+        summary = self.old_report()
+        done = self.run_report("--help")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("usage: ", done.stdout)
+        self.assertIn("--details", done.stdout)
+        self.assertNotIn("SUMMARY (", done.stdout)
+        self.assertEqual(summary.read_bytes(), b"old report")
+
+    def test_unknown_argument_is_an_error_and_keeps_the_old_report(self):
+        summary = self.old_report()
+        done = self.run_report("--detail-typo")
+        self.assertEqual(done.returncode, 2, done.stdout)
+        self.assertIn("unrecognized arguments", done.stderr)
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(summary.read_bytes(), b"old report")
 
 
 if __name__ == "__main__":
