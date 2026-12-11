@@ -1522,5 +1522,112 @@ class FactTests(TerminalCase):
         self.assertEqual(self.facts(), ["Unknown (not collected)"])
 
 
+BRIEF = "show ip interface brief"
+
+
+def interfaces_up(up, total):
+    return f"Interfaces up: {up} of {total} (up = status up and protocol up)"
+
+
+class InterfaceFactTests(TerminalCase):
+    def brief(self):
+        return fixture("SYNTHETIC_show_ip_interface_brief.txt").rstrip("\n")
+
+    def interface_lines(self, output):
+        """Report one host with this output; return its CSV row and facts."""
+        row = self.row_for(**{BRIEF: output})
+        facts = self.facts()
+        return row, [line for line in facts if line.startswith("Interfaces up:")]
+
+    def assertUnknown(self, output):
+        row, lines = self.interface_lines(output)
+        self.assertEqual(lines, ["Interfaces up: Unknown"], output)
+        return row
+
+    def test_interfaces_up_from_the_sample(self):
+        _, lines = self.interface_lines(self.brief())
+        self.assertEqual(lines, [interfaces_up(2, 2)])
+        self.assertFits()
+
+    def test_up_needs_status_up_and_protocol_up(self):
+        more = "".join(
+            f"\nGigabitEthernet1/0/{port}   unassigned      YES unset  {state}"
+            for port, state in enumerate(
+                (
+                    "up                    down",
+                    "down                  up",
+                    "down                  down",
+                    "administratively down down",
+                ),
+                2,
+            )
+        )
+        _, lines = self.interface_lines(self.brief() + more)
+        self.assertEqual(lines, [interfaces_up(2, 6)])
+
+    def test_a_log_message_gives_unknown(self):
+        message = "*Mar  1 00:00:01.000: %LINK-3-UPDOWN: Interface Vlan1, changed"
+        head, first, last = self.brief().split("\n")
+        for output in (
+            "\n".join((message, head, first, last)),
+            "\n".join((head, first, message, last)),
+            "\n".join((head, first, last, message)),
+            "\n".join((head, first + message, last)),
+        ):
+            with self.subTest(output=output):
+                self.assertUnknown(output)
+
+    def test_a_truncated_table_gives_unknown_and_changes_nothing_else(self):
+        healthy = self.row_for()
+        text = self.brief()
+        head = text.split("\n")[0]
+        down = "\nGigabitEthernet1/0/2   unassigned      YES unset  "
+        for output in (
+            head,
+            head[:40],
+            text[: text.rindex("YES")],
+            text[: text.rindex("up")].rstrip(),
+            text[:-1],
+            text + down + "administratively down",
+            text + down + "down                  do",
+            text + "\n --More-- ",
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(self.assertUnknown(output), healthy)
+
+    def test_unrecognised_or_missing_output_gives_unknown(self):
+        text = self.brief()
+        for output in (
+            "",
+            "x",
+            "% Invalid input detected at '^' marker.",
+            "unexpected line\n" + text,
+            text.replace("up                    up", "up                    odd", 1),
+            text.replace("up                    up", "odd                   up", 1),
+        ):
+            with self.subTest(output=output):
+                self.assertUnknown(output)
+
+    def test_a_missing_command_gives_unknown(self):
+        outputs = healthy_outputs()
+        del outputs[BRIEF]
+        self.inventory("SW-1")
+        self.collect("SW-1", outputs)
+        self.report()
+        self.assertIn("Interfaces up: Unknown", self.facts())
+
+    def test_conflicting_rows_give_unknown(self):
+        text = self.brief()
+        row = text.split("\n")[1]
+        for repeat in (row, row[: row.rindex("up")] + "down"):
+            with self.subTest(repeat=repeat):
+                self.assertUnknown(f"{text}\n{repeat}")
+
+    def test_a_command_collected_twice_gives_unknown(self):
+        bar = "=" * 60
+        second = f"{self.brief()}\n{bar}\nCOMMAND: {BRIEF}\n{bar}\n{self.brief()}"
+        self.assertUnknown(second)
+
+
 if __name__ == "__main__":
     unittest.main()

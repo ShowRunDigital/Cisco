@@ -837,6 +837,54 @@ def member_flash(free, number, members):
     return free.get("flash:", free.get("bootflash:"))
 
 
+# The same rules and words as read_interfaces and get_section
+# in compare_runs.py. Log messages are not removed, so one in
+# this table makes it unreadable.
+INTERFACE_HEADER = (
+    r"(?m)^Interface\s+IP-Address\s+OK\?\s+Method\s+Status\s+Protocol[ \t]*$"
+)
+INTERFACE_ROW = r"(\S+)\s+\S+\s+(?:YES|NO)\s+\S+\s+(\S.*?)\s+(\S+)\s*"
+INTERFACE_STATUS = {"up", "down", "administratively down"}
+INTERFACE_PROTOCOL = {"up", "down"}
+
+
+def read_interfaces(text):
+    """[(status, protocol)] of each interface, or None."""
+
+    command = "show ip interface brief"
+    heading = r"(?im)" + HEADING + re.escape(command) + HEADING_END
+
+    # Missing, or collected twice.
+    if len(re.findall(heading, text)) != 1:
+        return None
+
+    output = get_command(text, command)
+    header = re.search(INTERFACE_HEADER, output)
+
+    if not header or output[:header.start()].strip():
+        return None
+
+    rows = [
+        re.fullmatch(INTERFACE_ROW, line)
+        for line in output[header.end():].splitlines()
+        if line.strip()
+    ]
+
+    # No rows, a row that cannot be read, or a name twice.
+    if not rows or not all(rows) or len({row[1] for row in rows}) != len(rows):
+        return None
+
+    states = [(row[2], row[3]) for row in rows]
+
+    if any(
+        status not in INTERFACE_STATUS or protocol not in INTERFACE_PROTOCOL
+        for status, protocol in states
+    ):
+        return None
+
+    return states
+
+
 def get_facts(text, members):
     """The lines of facts about one collected switch."""
 
@@ -897,6 +945,16 @@ def get_facts(text, members):
                 f"link OK {link}, link active {active}, sync OK {sync}, "
                 f"loopback {loopback}"
             )
+
+    interfaces = read_interfaces(text)
+
+    if interfaces is None:
+        facts.append("Interfaces up: Unknown")
+    else:
+        facts.append(
+            f"Interfaces up: {interfaces.count(('up', 'up'))} of "
+            f"{len(interfaces)} (up = status up and protocol up)"
+        )
 
     return facts
 
