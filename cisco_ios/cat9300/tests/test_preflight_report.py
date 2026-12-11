@@ -78,6 +78,11 @@ def healthy_outputs():
         "show platform": fixture("show_platform.txt"),
         "show ip interface brief": fixture("SYNTHETIC_show_ip_interface_brief.txt"),
         "show file systems": fixture("show_file_systems_9300_stack.txt"),
+        "show crypto entropy status": fixture("show_crypto_entropy_status_c9300.txt"),
+        "show environment all": fixture("SYNTHETIC_show_environment_all_stack.txt"),
+        "show interfaces counters errors": fixture(
+            "SYNTHETIC_show_interfaces_counters_errors.txt"
+        ),
     }
 
 
@@ -1627,6 +1632,515 @@ class InterfaceFactTests(TerminalCase):
         bar = "=" * 60
         second = f"{self.brief()}\n{bar}\nCOMMAND: {BRIEF}\n{bar}\n{self.brief()}"
         self.assertUnknown(second)
+
+
+ENTROPY = "show crypto entropy status"
+ENVIRONMENT = "show environment all"
+COUNTERS = "show interfaces counters errors"
+
+
+class HardwareCase(TerminalCase):
+    def with_output(self, command, output):
+        """Report the healthy stack with one output replaced, or left out."""
+        outputs = healthy_outputs()
+        if output is None:
+            del outputs[command]
+        else:
+            outputs[command] = output
+        self.inventory("SW-1")
+        self.collect("SW-1", outputs)
+        return self.report()["SW-1"]
+
+    def assertPasses(self, row):
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(row["Findings"], "")
+
+    def single(self, **replaced):
+        """The one real switch, with its transcribed outputs."""
+        outputs = {
+            "show version": fixture("SYNTHETIC_show_version_install_single.txt"),
+            "show switch": fixture("SYNTHETIC_show_switch_single.txt"),
+            "show boot": fixture("show_boot_c9300.txt"),
+            "show file systems": fixture("show_file_systems_single.txt"),
+            PORTS: fixture("SYNTHETIC_show_switch_stack_ports_summary_single.txt"),
+            ENVIRONMENT: fixture("show_environment_all_c9300_single.txt"),
+        } | replaced
+        return self.row_for(**outputs)
+
+
+class RealSwitchTests(HardwareCase):
+    def test_review_is_for_the_empty_slot_only(self):
+        row = self.single()
+        self.assertReview(row)
+        self.assertEqual(row["Findings"], "Power supply 1B: Not Present")
+        facts = self.facts()
+        for line in (
+            "Entropy source 1 CPU jitter: Working (Prim)",
+            "Entropy source 2 ACT-2: Working (Phy)",
+            "Entropy source 3 randfill: Working (NPhy)",
+            "Entropy source 4 getrandombytes: Working (NPhy)",
+            (
+                "Power supply 1A: Status OK, Sys Pwr Good, PoE Pwr Good, 1100 W, "
+                "PWR-C1-1100WAC-P, serial FAKE0000001"
+            ),
+            "Power supply 1B: Not Present",
+            "Fan 1/1: OK, speed 5440, Front to Back",
+            "Fan 1/3: OK, speed 5440, Front to Back",
+            "Temperature 1 INLET: GREEN, 24 Celsius",
+            "Temperature 1 HOTSPOT: GREEN, 45 Celsius",
+        ):
+            self.assertIn(line, " ".join(" ".join(facts).split()))
+        self.assertFits()
+
+
+class EntropyTests(HardwareCase):
+    def healthy(self):
+        return fixture("show_crypto_entropy_status_c9300.txt")
+
+    def assertUnreadable(self, output):
+        row = self.with_output(ENTROPY, output)
+        self.assertReview(row, f"{ENTROPY} not readable")
+        self.assertIn("Entropy sources: Unknown", self.facts())
+
+    def test_each_source_that_is_not_working_is_named(self):
+        for number, name in enumerate(
+            ("CPU jitter", "ACT-2", "randfill", "getrandombytes"), 1
+        ):
+            for status in ("Failed", "Not Working", "working"):
+                with self.subTest(name=name, status=status):
+                    lines = self.healthy().splitlines()
+                    lines[number] = changed(lines[number], "Working", status)
+                    row = self.with_output(ENTROPY, "\n".join(lines))
+                    self.assertReview(row)
+                    self.assertEqual(
+                        row["Findings"], f"Entropy source {name}: status {status}"
+                    )
+                    kind = ("Prim", "Phy", "NPhy", "NPhy")[number - 1]
+                    self.assertIn(
+                        f"Entropy source {number} {name}: {status} ({kind})",
+                        self.facts(),
+                    )
+
+    def test_failed_source_below_an_unreadable_row_is_still_named(self):
+        text = changed(self.healthy(), "Phy  Working", "Phy  ???    ")
+        text = changed(text, "NPhy Working    410     160", "NPhy Failed 410 160")
+        text = changed(text, "    410     384/157440\n2", "\n2")
+        row = self.with_output(ENTROPY, text)
+        self.assertReview(
+            row,
+            "Entropy source getrandombytes: status Failed",
+            f"{ENTROPY} not readable",
+        )
+
+    def test_missing_output_is_review(self):
+        self.assertUnreadable(None)
+
+    def test_output_cut_before_the_target_line_is_review(self):
+        text = self.healthy()
+        end = text.index("768 bits") + len("768 bits")
+        # Every cut point, so no truncation can pass.
+        for cut in (
+            1,
+            text.index("2 ACT-2"),
+            text.index("3 randfill") + 12,
+            text.index("Secure"),
+            text.index("Entropy target"),
+            end - 1,
+        ):
+            with self.subTest(cut=cut):
+                self.assertUnreadable(text[:cut])
+
+    def test_unrecognised_output_is_review(self):
+        text = self.healthy()
+        for label, output in (
+            ("placeholder", "something unexpected\n"),
+            ("empty", ""),
+            ("CLI error", CLI_ERROR),
+            ("no header", text.split("\n", 1)[1]),
+            ("other header", changed(text, "Status  Requests", "State  Requests")),
+            ("no rows", text[: text.index("1 CPU")] + text[text.index("Secure") :]),
+            ("row missing", changed(text, "2 ACT-2", "5 ACT-2")),
+            ("row twice", changed(text, "2 ACT-2", "1 ACT-2")),
+            ("row cut", changed(text, "    410     384/157440\n2", "\n2")),
+            ("no status", changed(text, "Phy  Working", "Phy         ")),
+            ("other type", changed(text, "Phy  Working", "Virt Failed ")),
+            ("extra line", changed(text, "Secure", "ACT-2 failed\nSecure")),
+            ("pager", text + "--More--\n"),
+            (
+                "row after the footer",
+                text + "5 other  Phy  Failed  1  0/0\n",
+            ),
+        ):
+            with self.subTest(label=label):
+                self.assertUnreadable(output)
+
+    def test_log_message_after_the_output_is_ignored(self):
+        message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console\n"
+        self.assertPasses(self.with_output(ENTROPY, self.healthy() + message))
+
+    def test_each_source_that_is_not_listed_is_named(self):
+        for name in ("CPU jitter", "ACT-2", "randfill", "getrandombytes"):
+            with self.subTest(name=name):
+                lines = self.healthy().splitlines()
+                kept = [x for x in lines[1:5] if name not in x]
+                self.assertEqual(len(kept), 3)
+                # Numbered again, so only the missing source is wrong.
+                lines[1:5] = [f"{n}{x[1:]}" for n, x in enumerate(kept, 1)]
+                row = self.with_output(ENTROPY, "\n".join(lines))
+                self.assertReview(row)
+                self.assertEqual(row["Findings"], f"Entropy source {name}: not listed")
+
+    def test_collected_entropy_below_the_target_is_review(self):
+        for target, collected in ((256, 255), (256, 0), (1024, 768)):
+            with self.subTest(target=target, collected=collected):
+                text = changed(self.healthy(), "target = 256", f"target = {target}")
+                text = changed(text, "collected = 768", f"collected = {collected}")
+                row = self.with_output(ENTROPY, text)
+                self.assertReview(row)
+                self.assertEqual(
+                    row["Findings"],
+                    f"Entropy collected {collected} bits is below target {target} bits",
+                )
+
+    def test_collected_entropy_equal_to_the_target_passes(self):
+        text = changed(self.healthy(), "collected = 768", "collected = 256")
+        self.assertPasses(self.with_output(ENTROPY, text))
+
+    def test_elapsed_time_wording_is_not_judged(self):
+        for elapsed in (
+            "less than 1 minute ago",
+            "1 minute ago",
+            "2 hours 5 minutes ago",
+            "999 minutes ago",
+        ):
+            with self.subTest(elapsed=elapsed):
+                text = changed(self.healthy(), "31 minutes ago", elapsed)
+                self.assertPasses(self.with_output(ENTROPY, text))
+
+
+def environment():
+    return fixture("SYNTHETIC_show_environment_all_stack.txt")
+
+
+def environment_line(start, new):
+    """The healthy output with the one line that starts so replaced."""
+    lines = environment().splitlines()
+    found = [
+        i for i, line in enumerate(lines) if " ".join(line.split()).startswith(start)
+    ]
+    assert len(found) == 1, start
+    lines[found[0]] = new
+    return "\n".join(lines) + "\n"
+
+
+class EnvironmentTests(HardwareCase):
+    def assertOnly(self, output, finding):
+        row = self.with_output(ENVIRONMENT, output)
+        self.assertReview(row)
+        self.assertEqual(row["Findings"], finding)
+
+    def test_healthy_stack_passes_and_lists_facts(self):
+        self.assertPasses(self.with_output(ENVIRONMENT, environment()))
+        facts = self.facts()
+        self.assertEqual(sum(f.startswith("Power supply ") for f in facts), 4)
+        self.assertEqual(sum(f.startswith("Fan ") for f in facts), 6)
+        self.assertEqual(sum(f.startswith("Temperature ") for f in facts), 6)
+
+    def test_bad_power_supply_values_name_member_and_slot(self):
+        for values, words in (
+            ("No Input Power  Bad   Bad   1100", "Status No Input Power, Sys Pwr Bad"),
+            ("OK    Bad   Good   1100", "Sys Pwr Bad"),
+            ("OK    Good  Bad    1100", "PoE Pwr Bad"),
+            ("Bad   Good  Good   1100", "Status Bad"),
+        ):
+            with self.subTest(values=values):
+                output = environment_line(
+                    "2B ", f"2B  PWR-C1-350WAC-P FAKE0000004 {values}"
+                )
+                row = self.with_output(ENVIRONMENT, output)
+                self.assertReview(row, f"Power supply 2B: {words}")
+                self.assertNotIn("Power supply 2A", row["Findings"])
+
+    def test_empty_slot_is_review(self):
+        self.assertOnly(
+            environment_line("2A ", "2A  Not Present"),
+            "Power supply 2A: Not Present",
+        )
+
+    def test_unreadable_power_row_names_the_slot(self):
+        for row in ("2B", "2B  PWR-C1-350WAC-P FAKE0000004 OK  Good", "2B  Unknown"):
+            with self.subTest(row=row):
+                self.assertOnly(
+                    environment_line("2B ", row), "Power supply 2B: row not readable"
+                )
+
+    def test_member_missing_from_the_power_table(self):
+        self.assertOnly(environment_line("2B ", ""), "Power supply 2B: not listed")
+        lines = environment().splitlines()
+        output = "\n".join(x for x in lines if not x.startswith(("2A", "2B")))
+        row = self.with_output(ENVIRONMENT, output)
+        self.assertReview(
+            row, "Power supply 2A: not listed", "Power supply 2B: not listed"
+        )
+
+    def test_fan_that_is_not_ok_is_named(self):
+        for state in ("NOT OK", "Faulty", "ok"):
+            with self.subTest(state=state):
+                self.assertOnly(
+                    environment_line("2 2 ", f"  2  2  0  {state}  Front to Back"),
+                    f"Fan 2/2: State {state}",
+                )
+
+    def test_member_missing_from_the_fan_table(self):
+        lines = environment().splitlines()
+        output = "\n".join(x for x in lines if not re.match(r"  2 +\d", x))
+        self.assertOnly(output, f"{ENVIRONMENT}: no fan listed for switch 2")
+
+    def test_temperature_that_is_not_green_is_named(self):
+        for state in ("YELLOW", "RED", "NOT PRESENT"):
+            with self.subTest(state=state):
+                self.assertOnly(
+                    environment_line(
+                        "SYSTEM OUTLET 2",
+                        f" SYSTEM OUTLET  2  {state}  99 Celsius  0 - 125",
+                    ),
+                    f"Temperature 2 OUTLET: State {state}",
+                )
+
+    def test_member_without_temperature_sensors(self):
+        lines = environment().splitlines()
+        output = "\n".join(x for x in lines if not re.match(r" SYSTEM \S+ +2 ", x))
+        self.assertOnly(
+            output,
+            f"{ENVIRONMENT}: no SYSTEM INLET, OUTLET, HOTSPOT temperature sensor "
+            "for switch 2",
+        )
+
+    def test_each_required_temperature_sensor_that_is_missing_is_named(self):
+        for number in (1, 2):
+            for name in ("INLET", "OUTLET", "HOTSPOT"):
+                with self.subTest(number=number, name=name):
+                    self.assertOnly(
+                        environment_line(f"SYSTEM {name} {number}", ""),
+                        f"{ENVIRONMENT}: no SYSTEM {name} temperature sensor "
+                        f"for switch {number}",
+                    )
+
+    def test_damaged_system_sensor_row_is_review(self):
+        message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console"
+        row = "SYSTEM OUTLET  2  RED  99 Celsius  0 - 125"
+        for label, damaged in (
+            ("split by a log message", f" S{message}\n{row[1:]}"),
+            ("pager", f" --More-- {row}"),
+            ("stray text", f" x {row}"),
+        ):
+            with self.subTest(label=label):
+                found = self.with_output(
+                    ENVIRONMENT, environment_line("SYSTEM OUTLET 2", damaged)
+                )
+                self.assertReview(
+                    found,
+                    f"{ENVIRONMENT}: temperature sensors not readable",
+                    f"{ENVIRONMENT}: no SYSTEM OUTLET temperature sensor for switch 2",
+                )
+                self.assertIn("Temperatures: Unknown", self.facts())
+
+    def test_unrecognised_line_in_the_sensor_list_is_review(self):
+        # Every required sensor is still there, so only the line is wrong.
+        for line in (
+            " x SYSTEM OUTLET  2  RED  99 Celsius  0 - 125",
+            "YSTEM OUTLET  2  RED  99 Celsius  0 - 125",
+            " ASIC TEMP      2  RED  99 Celsius  0 - 125",
+            " PS1 Vout       2  GOOD",
+            " --More--",
+        ):
+            for before in ("PS1 Vout 1", "SYSTEM HOTSPOT 2"):
+                with self.subTest(line=line, before=before):
+                    lines = environment().splitlines()
+                    place = next(
+                        i
+                        for i, x in enumerate(lines)
+                        if " ".join(x.split()).startswith(before)
+                    )
+                    lines.insert(place, line)
+                    self.assertOnly(
+                        "\n".join(lines),
+                        f"{ENVIRONMENT}: temperature sensors not readable",
+                    )
+
+    def test_known_lines_in_the_sensor_list_pass(self):
+        message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console"
+        heading = (
+            "Sensor List: Environmental Monitoring\n"
+            " Sensor  Location  State  Reading  Range(min-max)\n"
+        )
+        second = (
+            f"{message}\n\n{heading}"
+            " PS1 Vin        2  GOOD  120125 mV  90 - 264\n"
+            " PS2 Vout       2  NOT PRESENT  0 mV  na\n"
+            " PS1 Vout       2  GOOD  56000 mV  na"
+        )
+        self.assertPasses(
+            self.with_output(ENVIRONMENT, environment_line("PS1 Vout 2", second))
+        )
+
+    def test_bad_power_supply_is_named_when_no_members_are_read(self):
+        for values, words in (
+            ("2B  Not Present", "Not Present"),
+            ("2B  PWR-C1-350WAC-P FAKE0000004 Bad Good n/a 350", "Status Bad"),
+            ("2B  Unknown", "row not readable"),
+        ):
+            with self.subTest(values=values):
+                row = self.row_for(
+                    show_switch="something unexpected\n",
+                    show_environment_all=environment_line("2B ", values),
+                )
+                self.assertReview(
+                    row, "Stack state unknown", f"Power supply 2B: {words}"
+                )
+                self.assertNotIn("Power supply 2A", row["Findings"])
+
+    def test_ps_sensor_rows_are_not_judged(self):
+        output = environment().replace("GOOD ", "NOT PRESENT ")
+        self.assertNotEqual(output, environment())
+        self.assertPasses(self.with_output(ENVIRONMENT, output))
+
+    def test_unreadable_sections(self):
+        text = environment()
+        for label, output, section in (
+            (
+                "sensor header",
+                changed(text, "Location        State", "Place  State"),
+                "temperature sensors",
+            ),
+            (
+                "fan header",
+                changed(text, "Speed   State", "State   Speed"),
+                "fan table",
+            ),
+            (
+                "power header",
+                changed(text, "Sys Pwr  PoE Pwr", "PoE Pwr  Sys Pwr"),
+                "power supply table",
+            ),
+            (
+                "cut temperature row",
+                environment_line("SYSTEM HOTSPOT 2", " SYSTEM HOTSPOT  2  GRE"),
+                "temperature sensors",
+            ),
+            (
+                "cut fan row",
+                environment_line("2 3 ", "  2       3      5440      OK"),
+                "fan table",
+            ),
+            ("stray fan text", environment_line("2 3 ", "  2"), "fan table"),
+        ):
+            with self.subTest(label=label):
+                row = self.with_output(ENVIRONMENT, output)
+                self.assertReview(row, f"{ENVIRONMENT}: {section} not readable")
+
+    def test_missing_or_garbled_output_is_review_for_every_section(self):
+        for output in (None, "", "something unexpected\n", CLI_ERROR):
+            with self.subTest(output=output):
+                row = self.with_output(ENVIRONMENT, output)
+                self.assertReview(
+                    row,
+                    f"{ENVIRONMENT}: power supply table not readable",
+                    f"{ENVIRONMENT}: fan table not readable",
+                    f"{ENVIRONMENT}: temperature sensors not readable",
+                )
+                for line in (
+                    "Power supplies: Unknown",
+                    "Fans: Unknown",
+                    "Temperatures: Unknown",
+                ):
+                    self.assertIn(line, self.facts())
+
+    def test_fault_after_a_blank_line_or_log_message_is_still_read(self):
+        message = "*Dec 10 08:00:00.000: %SYS-5-CONFIG_I: Configured from console"
+        for gap in ("", message):
+            with self.subTest(gap=gap):
+                output = environment_line(
+                    "2 3 ", f"{gap}\n  2  3  0  NOT OK  Front to Back"
+                )
+                self.assertOnly(output, "Fan 2/3: State NOT OK")
+
+
+def counters(port, column, value):
+    """The healthy counters with one value changed."""
+    lines = fixture("SYNTHETIC_show_interfaces_counters_errors.txt").split("\n")
+    header = next(i for i, x in enumerate(lines) if column in x.split())
+    place = lines[header].split().index(column)
+    row = next(i for i in range(header, len(lines)) if lines[i].split()[0] == port)
+    cells = lines[row].split()
+    cells[place] = str(value)
+    lines[row] = "  ".join(cells)
+    return "\n".join(lines)
+
+
+class CounterTests(HardwareCase):
+    def assertNotes(self, row, *notes):
+        self.assertEqual(row["Basic Status"], "ON TARGET", row)
+        self.assertEqual(row["Findings"], "; ".join(notes))
+        self.assertEqual(self.summary_lines()[0].split()[-1], "0")
+
+    def test_zero_counters_give_no_note(self):
+        healthy = fixture("SYNTHETIC_show_interfaces_counters_errors.txt")
+        self.assertPasses(self.with_output(COUNTERS, healthy))
+
+    def test_every_counter_is_noted(self):
+        columns = (
+            *("Align-Err", "FCS-Err", "Xmit-Err", "Rcv-Err"),
+            *("UnderSize", "OutDiscards", "Single-Col", "Multi-Col"),
+            *("Late-Col", "Excess-Col", "Carri-Sen", "Runts", "OverSize"),
+        )
+        for column in columns:
+            with self.subTest(column=column):
+                row = self.with_output(COUNTERS, counters("Gi1/0/2", column, 7))
+                self.assertNotes(row, f"Note: Gi1/0/2: {column} 7")
+
+    def test_one_note_for_each_port(self):
+        output = counters("Gi1/0/1", "FCS-Err", 12)
+        lines = output.split("\n")
+        lines = [
+            re.sub(r"0$", "3", x) if x.startswith(("Gi1/0/1", "Gi2/0/1")) else x
+            for x in lines
+        ]
+        row = self.with_output(COUNTERS, "\n".join(lines))
+        self.assertNotes(
+            row,
+            "Note: Gi1/0/1: FCS-Err 12, OutDiscards 3, Runts 3, OverSize 3",
+            "Note: Gi2/0/1: OutDiscards 3, Runts 3, OverSize 3",
+        )
+
+    def test_unreadable_output_is_a_note(self):
+        text = fixture("SYNTHETIC_show_interfaces_counters_errors.txt")
+        for label, output in (
+            ("placeholder", "something unexpected\n"),
+            ("first table only", text[: text.index("\n\n")]),
+            ("last row missing", text.rstrip().rsplit("\n", 1)[0]),
+            ("short row", text.rstrip()[:-1].rstrip()),
+            ("not a number", text.rstrip()[:-1] + "--"),
+            ("pager", text + "\n --More-- \n"),
+            ("row twice", text.rstrip() + "\n" + text.rstrip().rsplit("\n", 1)[1]),
+        ):
+            with self.subTest(label=label):
+                row = self.with_output(COUNTERS, output)
+                self.assertNotes(row, f"Note: {COUNTERS} not readable")
+
+    def test_readable_rows_are_still_noted_in_unreadable_output(self):
+        output = counters("Gi1/0/2", "FCS-Err", 5) + "\n --More-- \n"
+        row = self.with_output(COUNTERS, output)
+        self.assertNotes(
+            row,
+            "Note: Gi1/0/2: FCS-Err 5",
+            f"Note: {COUNTERS} not readable",
+        )
+
+    def test_missing_command_is_also_noted(self):
+        row = self.with_output(COUNTERS, None)
+        self.assertReview(row, f"Note: {COUNTERS} not readable")
+        self.assertEqual(self.summary_lines()[0].split()[-1], "1")
 
 
 if __name__ == "__main__":

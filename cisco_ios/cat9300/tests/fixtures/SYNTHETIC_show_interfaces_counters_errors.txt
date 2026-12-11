@@ -1,0 +1,14 @@
+Port         Align-Err     FCS-Err    Xmit-Err     Rcv-Err   UnderSize OutDiscards
+Gi1/0/1              0           0           0           0           0           0
+Gi1/0/2              0           0           0           0           0           0
+Gi2/0/1              0           0           0           0           0           0
+
+Port        Single-Col   Multi-Col    Late-Col  Excess-Col   Carri-Sen       Runts
+Gi1/0/1              0           0           0           0           0           0
+Gi1/0/2              0           0           0           0           0           0
+Gi2/0/1              0           0           0           0           0           0
+
+Port          OverSize
+Gi1/0/1              0
+Gi1/0/2              0
+Gi2/0/1              0

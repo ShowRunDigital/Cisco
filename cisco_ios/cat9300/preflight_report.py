@@ -714,6 +714,336 @@ def check_ring(output, numbers):
     return [], []
 
 
+# ---- Check entropy, environment and interface counters
+
+def spaced_lines(output):
+    """stack_lines with single spaces."""
+
+    return [" ".join(line.split()) for line in stack_lines(output)]
+
+
+ENTROPY_HEADER = "# Entropy source Type Status Requests Entropy Bits"
+
+# Number, source, type and status.
+ENTROPY_ROW = re.compile(
+    r"(\d{1,3}) (.{1,40}?) (Prim|Phy|NPhy) (.{1,40}?) "
+    r"\d{1,19} \d{1,19}/\d{1,19}(?: \(\*\))?"
+)
+
+ENTROPY_SOURCES = ("CPU jitter", "ACT-2", "randfill", "getrandombytes")
+
+# The last line that says something about the sources. Without
+# it the output has been cut off. Target and collected bits.
+ENTROPY_TOTAL = (
+    r"Entropy target = (\d{1,19}) bits; "
+    r"entropy actually collected = (\d{1,19}) bits"
+)
+
+# Every line that may follow the source rows.
+ENTROPY_FOOTER = re.compile(
+    r"Secure \(SEC-CRY-PRIM\) mode (?:disabled|enabled)|"
+    r"\(\*\) - The entropy collected from NPhy sources was not counted|"
+    r"as a part of achieving the entropy target|"
+    r"Fresh entropy collected once every \d+ minutes|"
+    # How long ago is not judged, so any wording is accepted.
+    r"Entropy most recently collected .{1,60} ago|"
+    r"-- Primary entropy source version [\d.]+ --|"
+    r"Crypto Version:|IC2M \S+|CiscoSSL \S+|" + ENTROPY_TOTAL
+)
+
+
+# Returns the source rows that could be read, and whether the
+# whole output could. A broken source must never pass, so one
+# line that is not known makes the output unreadable.
+def read_entropy(output):
+    lines = spaced_lines(output)
+    rows = map(ENTROPY_ROW.fullmatch, lines)
+    sources = [row.groups() for row in rows if row]
+
+    # A row that is not directly under the heading with the
+    # others lands here, and is not a footer line.
+    footer = lines[1 + len(sources):]
+    readable = (
+        lines[:1] == [ENTROPY_HEADER]
+        and bool(sources)
+        # Numbered from 1, so no row is missing or repeated.
+        and [int(row[0]) for row in sources]
+        == list(range(1, len(sources) + 1))
+        and all(ENTROPY_FOOTER.fullmatch(line) for line in footer)
+        and any(re.fullmatch(ENTROPY_TOTAL, line) for line in footer)
+    )
+
+    return sources, readable
+
+
+def check_entropy(output, numbers):
+    sources, readable = read_entropy(output)
+    issues = [
+        f"Entropy source {name}: status {status}"
+        for _, name, _, status in sources
+        if status != "Working"
+    ]
+
+    lines = spaced_lines(output)
+
+    # Without the heading there is no list to be missing from.
+    if ENTROPY_HEADER in lines:
+        listed = {name for _, name, _, _ in sources}
+        issues += [
+            f"Entropy source {name}: not listed"
+            for name in ENTROPY_SOURCES
+            if name not in listed
+        ]
+
+    for total in filter(None, map(re.compile(ENTROPY_TOTAL).fullmatch, lines)):
+        target, collected = map(int, total.groups())
+
+        if collected < target:
+            issues.append(
+                f"Entropy collected {collected} bits is below "
+                f"target {target} bits"
+            )
+
+    if not readable:
+        issues.append("show crypto entropy status not readable")
+
+    return issues, []
+
+
+POWER_HEADER = "SW PID Serial# Status Sys Pwr PoE Pwr Watts"
+FAN_HEADER = "Switch FAN Speed State Airflow direction"
+SENSOR_HEADER = r"Sensor Location State Reading(?: .*)?"
+
+# PID, serial, status, system power, PoE power and watts.
+POWER_ROW = re.compile(
+    r"(\S+) (\S+) (.{1,40}?) (\S+) (\S+) (\d{1,6})"
+)
+FAN_ROW = re.compile(
+    r"(\d{1,3}) (\d{1,3}) (\d{1,6}) (.{1,40}?) "
+    r"(Front to Back|Back to Front|N/A)"
+)
+# Name, switch, state and degrees.
+TEMPERATURE_ROW = re.compile(
+    r"SYSTEM (\S+) (\d{1,3}) (.{1,40}?) (-?\d{1,4}) Celsius "
+    r"(?:-?\d{1,4} ?- ?-?\d{1,4}|na)"
+)
+SYSTEM_SENSORS = ("INLET", "OUTLET", "HOTSPOT")
+
+# The other lines known in the sensor list. The state has no
+# digits, so a row joined to the next one does not match.
+OTHER_SENSOR_LINE = re.compile(
+    r"Sensor List: ?Environmental Monitoring|"
+    r"PS\d(?: [A-Za-z]{1,10}){1,2} \d{1,3} [A-Za-z ]{1,20}? "
+    r"-?\d{1,7} [A-Za-z]{1,7} (?:-?\d{1,4} ?- ?-?\d{1,4}|na)"
+)
+
+
+# Rows are found by how they start, wherever they are, so a
+# blank line or log message cannot hide the rows after it.
+# The sensor list runs from its heading to the fan or power
+# heading. A line in it that is not known may be a damaged
+# SYSTEM row. The values of the PS1 and PS2 rows are not read.
+def read_environment(output):
+    lines = spaced_lines(output)
+    power = []
+    fans = []
+    temperatures = []
+    bad = set()
+    sensor_list = False
+
+    for line in lines:
+        if re.fullmatch(SENSOR_HEADER, line):
+            sensor_list = True
+            continue
+
+        if line in (FAN_HEADER, POWER_HEADER):
+            sensor_list = False
+            continue
+
+        slot = re.match(r"(\d{1,3})([A-Z])\b ?(.*)", line)
+
+        if slot and slot[2] in "AB":
+            rest = slot[3]
+            row = POWER_ROW.fullmatch(rest)
+            power.append((
+                int(slot[1]),
+                slot[2],
+                "Not Present" if rest == "Not Present"
+                else row.groups() if row else None
+            ))
+        elif slot:
+            bad.add("power")
+        elif line[:1].isdigit():
+            row = FAN_ROW.fullmatch(line)
+
+            if row:
+                fans.append((int(row[1]), int(row[2]), *row.groups()[2:]))
+            else:
+                bad.add("fan")
+        elif line.startswith("SYSTEM"):
+            row = TEMPERATURE_ROW.fullmatch(line)
+
+            if row:
+                temperatures.append(
+                    (int(row[2]), row[1], row[3], row[4])
+                )
+            else:
+                bad.add("temperature")
+        elif sensor_list and not OTHER_SENSOR_LINE.fullmatch(line):
+            bad.add("temperature")
+
+    headed = {
+        section
+        for section, header in (
+            ("power", re.escape(POWER_HEADER)),
+            ("fan", re.escape(FAN_HEADER)),
+            ("temperature", SENSOR_HEADER),
+        )
+        if any(re.fullmatch(header, line) for line in lines)
+    }
+
+    return power, fans, temperatures, headed, bad
+
+
+def check_environment(output, numbers):
+    command = "show environment all"
+    power, fans, temperatures, headed, bad = read_environment(output)
+    members = sorted(set(numbers))
+    issues = [
+        f"{command}: {title} not readable"
+        for section, title in (
+            ("power", "power supply table"),
+            ("fan", "fan table"),
+            ("temperature", "temperature sensors"),
+        )
+        if section not in headed or section in bad
+    ]
+
+    for number, slot, row in power:
+        # With no members read, every supply is judged.
+        if members and number not in members:
+            continue
+
+        if row is None:
+            fault = "row not readable"
+        elif row == "Not Present":
+            fault = row
+        else:
+            status, system, poe = row[2:5]
+            fault = ", ".join(
+                f"{name} {value}"
+                for name, value, good in (
+                    ("Status", status, ("OK",)),
+                    ("Sys Pwr", system, ("Good",)),
+                    ("PoE Pwr", poe, ("Good", "n/a", "N/A")),
+                )
+                if value not in good
+            )
+
+        if fault:
+            issues.append(f"Power supply {number}{slot}: {fault}")
+
+    issues += [
+        f"Fan {number}/{fan}: State {state}"
+        for number, fan, _, state, _ in fans
+        if state != "OK"
+    ]
+    issues += [
+        f"Temperature {number} {name}: State {state}"
+        for number, name, state, _ in temperatures
+        if state != "GREEN"
+    ]
+
+    # Every member needs both slots, a fan and the sensors.
+    slots = {(number, slot) for number, slot, _ in power}
+
+    for number in members:
+        if "power" in headed:
+            issues += [
+                f"Power supply {number}{slot}: not listed"
+                for slot in "AB"
+                if (number, slot) not in slots
+            ]
+
+        if "fan" in headed and number not in {row[0] for row in fans}:
+            issues.append(f"{command}: no fan listed for switch {number}")
+
+        listed = {name for member, name, _, _ in temperatures
+                  if member == number}
+        missing = [name for name in SYSTEM_SENSORS if name not in listed]
+
+        if "temperature" in headed and missing:
+            issues.append(
+                f"{command}: no SYSTEM {', '.join(missing)} temperature "
+                f"sensor for switch {number}"
+            )
+
+    return issues, []
+
+
+# Every counter of the three tables.
+ERROR_COUNTERS = {
+    "Align-Err", "FCS-Err", "Xmit-Err", "Rcv-Err", "UnderSize",
+    "OutDiscards", "Single-Col", "Multi-Col", "Late-Col",
+    "Excess-Col", "Carri-Sen", "Runts", "OverSize"
+}
+
+
+# Notes only. The values are for the operator to judge.
+def check_counters(output, numbers):
+    columns = []
+    tables = []
+    seen = []
+    nonzero = {}
+    readable = True
+
+    for line in spaced_lines(output):
+        name, *values = line.split()
+
+        if name == "Port":
+            columns = values
+            seen += values
+            tables.append([])
+        elif (
+            re.fullmatch(r"[A-Za-z-]+\d+(?:/\d+)*", name)
+            and columns
+            and len(values) == len(columns)
+            and all(re.fullmatch(r"\d{1,20}", value) for value in values)
+        ):
+            tables[-1].append(name)
+
+            for column, value in zip(columns, values):
+                if value.strip("0"):
+                    nonzero.setdefault(name, []).append(f"{column} {value}")
+        else:
+            readable = False
+
+    # Every counter once, and the same ports in every table,
+    # so output that was cut off is not taken as complete.
+    ports = set(tables[0]) if tables else set()
+
+    if (
+        not ports
+        or len(seen) != len(set(seen))
+        or not ERROR_COUNTERS <= set(seen)
+        or any(
+            len(table) != len(ports) or set(table) != ports
+            for table in tables
+        )
+    ):
+        readable = False
+
+    notes = [
+        f"Note: {port}: {', '.join(found)}"
+        for port, found in nonzero.items()
+    ]
+
+    if not readable:
+        notes.append("Note: show interfaces counters errors not readable")
+
+    return [], notes
+
+
 # ---- Facts shown on screen
 
 # Facts are for the operator to read. They never add a
@@ -885,6 +1215,55 @@ def read_interfaces(text):
     return states
 
 
+def get_hardware_facts(text):
+    """The entropy sources, power supplies, fans and temperatures."""
+
+    sources, readable = read_entropy(
+        get_command(text, "show crypto entropy status") or ""
+    )
+    facts = [
+        f"Entropy source {number} {name}: {status} ({kind})"
+        for number, name, kind, status in sources
+    ] if readable else ["Entropy sources: Unknown"]
+
+    power, fans, temperatures, headed, bad = read_environment(
+        get_command(text, "show environment all") or ""
+    )
+
+    if "power" not in headed - bad or not power or any(
+        row is None for _, _, row in power
+    ):
+        facts.append("Power supplies: Unknown")
+    else:
+        for number, slot, row in sorted(power, key=lambda p: p[:2]):
+            if row != "Not Present":
+                pid, serial, status, system, poe, watts = row
+                row = (
+                    f"Status {status}, Sys Pwr {system}, PoE Pwr {poe}, "
+                    f"{watts} W, {pid}, serial {serial}"
+                )
+
+            facts.append(f"Power supply {number}{slot}: {row}")
+
+    if "fan" not in headed - bad or not fans:
+        facts.append("Fans: Unknown")
+    else:
+        facts += [
+            f"Fan {number}/{fan}: {state}, speed {speed}, {airflow}"
+            for number, fan, speed, state, airflow in sorted(fans)
+        ]
+
+    if "temperature" not in headed - bad or not temperatures:
+        facts.append("Temperatures: Unknown")
+    else:
+        facts += [
+            f"Temperature {number} {name}: {state}, {degrees} Celsius"
+            for number, name, state, degrees in temperatures
+        ]
+
+    return facts
+
+
 def get_facts(text, members):
     """The lines of facts about one collected switch."""
 
@@ -956,7 +1335,7 @@ def get_facts(text, members):
             f"{len(interfaces)} (up = status up and protocol up)"
         )
 
-    return facts
+    return facts + get_hardware_facts(text)
 
 
 # ---- Analyze one collected file
@@ -1069,6 +1448,9 @@ def analyze(file):
         ("show switch stack-ports summary", check_stack_ports),
         ("show switch neighbors", check_neighbors),
         ("show switch stack-ring speed", check_ring),
+        ("show crypto entropy status", check_entropy),
+        ("show environment all", check_environment),
+        ("show interfaces counters errors", check_counters),
     ):
         found_issues, found_notes = check(
             get_command(text, command) or "", numbers

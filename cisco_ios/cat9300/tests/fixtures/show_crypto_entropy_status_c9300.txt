@@ -1,0 +1,19 @@
+# Entropy source       Type Status  Requests Entropy Bits
+1 CPU jitter           Prim Working    410     384/157440
+2 ACT-2                Phy  Working    410     384/157440
+3 randfill             NPhy Working    410     128/52480   (*)
+4 getrandombytes       NPhy Working    410     160/65600   (*)
+
+Secure (SEC-CRY-PRIM) mode disabled
+(*) - The entropy collected from NPhy sources was not counted
+        as a part of achieving the entropy target
+
+Fresh entropy collected once every 60 minutes
+Entropy most recently collected 31 minutes ago
+Entropy target = 256 bits; entropy actually collected = 768 bits
+
+-- Primary entropy source version 3.4.1 --
+
+Crypto Version:
+    IC2M Rel5a
+    CiscoSSL 1.1.1u.7.2.530
