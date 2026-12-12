@@ -4,6 +4,7 @@
 # Does not connect to switches or change configs.
 # ==================================================
 
+import argparse
 import csv
 import ipaddress
 import os
@@ -20,6 +21,24 @@ TARGET_VERSION = "17.15.6"
 
 # Least free space on each flash: 1 GB.
 MIN_FREE_BYTES = 1_000_000_000
+
+# Read before anything is removed, so that --help or a
+# mistyped option leaves the last report alone.
+parser = argparse.ArgumentParser(
+    description=(
+        "Summarize the latest collection run on screen and in "
+        "outputs/preflight_summary.csv. Does not connect to switches."
+    )
+)
+parser.add_argument(
+    "--details",
+    action="store_true",
+    help=(
+        "show findings, notes and facts for every switch (without it, only "
+        "the findings of REVIEW and NOT COLLECTED switches)"
+    ),
+)
+options = parser.parse_args()
 
 # Remove the last report first. If this run fails, no old
 # result is left behind to be read as current.
@@ -714,7 +733,7 @@ def check_ring(output, numbers):
     return [], []
 
 
-# ---- Check entropy, environment and interface counters
+# ---- Check entropy and environment
 
 def spaced_lines(output):
     """stack_lines with single spaces."""
@@ -979,69 +998,6 @@ def check_environment(output, numbers):
             )
 
     return issues, []
-
-
-# Every counter of the three tables.
-ERROR_COUNTERS = {
-    "Align-Err", "FCS-Err", "Xmit-Err", "Rcv-Err", "UnderSize",
-    "OutDiscards", "Single-Col", "Multi-Col", "Late-Col",
-    "Excess-Col", "Carri-Sen", "Runts", "OverSize"
-}
-
-
-# Notes only. The values are for the operator to judge.
-def check_counters(output, numbers):
-    columns = []
-    tables = []
-    seen = []
-    nonzero = {}
-    readable = True
-
-    for line in spaced_lines(output):
-        name, *values = line.split()
-
-        if name == "Port":
-            columns = values
-            seen += values
-            tables.append([])
-        elif (
-            re.fullmatch(r"[A-Za-z-]+\d+(?:/\d+)*", name)
-            and columns
-            and len(values) == len(columns)
-            and all(re.fullmatch(r"\d{1,20}", value) for value in values)
-        ):
-            tables[-1].append(name)
-
-            for column, value in zip(columns, values):
-                if value.strip("0"):
-                    nonzero.setdefault(name, []).append(f"{column} {value}")
-        else:
-            readable = False
-
-    # Every counter once, and the same ports in every table,
-    # so output that was cut off is not taken as complete.
-    ports = set(tables[0]) if tables else set()
-
-    if (
-        not ports
-        or len(seen) != len(set(seen))
-        or not ERROR_COUNTERS <= set(seen)
-        or any(
-            len(table) != len(ports) or set(table) != ports
-            for table in tables
-        )
-    ):
-        readable = False
-
-    notes = [
-        f"Note: {port}: {', '.join(found)}"
-        for port, found in nonzero.items()
-    ]
-
-    if not readable:
-        notes.append("Note: show interfaces counters errors not readable")
-
-    return [], notes
 
 
 # ---- Facts shown on screen
@@ -1450,7 +1406,6 @@ def analyze(file):
         ("show switch stack-ring speed", check_ring),
         ("show crypto entropy status", check_entropy),
         ("show environment all", check_environment),
-        ("show interfaces counters errors", check_counters),
     ):
         found_issues, found_notes = check(
             get_command(text, command) or "", numbers
@@ -1713,26 +1668,71 @@ for row, (issues, ring, _) in zip(rows, screens):
         sum(not issue.startswith("Note: ") for issue in issues)
     ])
 
-print("\nDETAILS")
 
-for row, (issues, _, facts) in zip(rows, screens):
-    print("-" * WIDTH)
-    say(f"{label(row)}: {row['Basic Status']}", f"{mark(row)} ", "   ")
+def split_notes(issues):
+    """The findings and the notes, each in their order."""
 
     findings = [i for i in issues if not i.startswith("Note: ")]
     notes = [i for i in issues if i.startswith("Note: ")]
 
-    for title, items in (("Findings", findings), ("Notes", notes)):
-        print(f"  {title}:" if items else f"  {title}: none")
+    return findings, notes
 
-        for item in items:
-            say(item, "    - ", "      ")
 
-    print("  Facts:")
+def heading(row):
+    say(f"{label(row)}: {row['Basic Status']}", f"{mark(row)} ", "   ")
 
-    for fact in facts:
-        indent = " " * (4 + len(fact) - len(fact.lstrip()))
-        say(fact.lstrip(), indent, indent + "  ")
+
+def listed(items):
+    for item in items:
+        say(item, "    - ", "      ")
+
+
+def print_details():
+    """Findings, notes and facts of every switch."""
+
+    print("\nDETAILS")
+
+    for row, (issues, _, facts) in zip(rows, screens):
+        print("-" * WIDTH)
+        heading(row)
+
+        for title, items in zip(("Findings", "Notes"), split_notes(issues)):
+            print(f"  {title}:" if items else f"  {title}: none")
+            listed(items)
+
+        print("  Facts:")
+
+        for fact in facts:
+            indent = " " * (4 + len(fact) - len(fact.lstrip()))
+            say(fact.lstrip(), indent, indent + "  ")
+
+
+def print_findings():
+    """The findings of the switches that need attention."""
+
+    attention = [
+        (row, split_notes(issues)[0])
+        for row, (issues, _, _) in zip(rows, screens)
+        if mark(row) == "!!"
+    ]
+
+    if attention:
+        print("\nFINDINGS")
+
+    for row, findings in attention:
+        heading(row)
+        listed(findings)
+
+    hidden = sum(len(split_notes(issues)[1]) for issues, _, _ in screens)
+
+    if hidden:
+        print(f"\nNotes not shown: {hidden}. Run with --details to see them.")
+
+
+if options.details:
+    print_details()
+else:
+    print_findings()
 
 not_collected = sum(
     1 for row in rows
