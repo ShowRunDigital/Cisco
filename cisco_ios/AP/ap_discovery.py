@@ -37,7 +37,7 @@ FIELDS = {
     "Tertiary_IP": ("Tertiary Cisco Controller IP Address",),
 }
 TAG_FIELDS = ["Site_Tag", "Policy_Tag", "RF_Tag"]
-COLUMNS = ["AP_Name", "New_Ethernet_MAC", "New_Serial", "Review", "Model",
+COLUMNS = ["AP_Name", "New_Ethernet_MAC", "New_Serial", "Batch", "Review", "Model",
            "Ethernet_MAC", "Radio_MAC", "State", *TAG_FIELDS, "Tag_Source",
            "Misconfigured", *FIELDS]
 

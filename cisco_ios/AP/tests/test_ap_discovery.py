@@ -92,6 +92,25 @@ class CollectTests(unittest.TestCase):
             "WARNING", (self.folder / "run.txt").read_text(encoding="utf-8")
         )
 
+    def test_batch_column_follows_new_serial_and_is_blank(self):
+        outputs = make_outputs()
+        # AP2 fails its detail lookup, so it also gets a Review note.
+        outputs["show ap name AP2 config general"] = TimeoutError("read timed out")
+        self.run_collect(FakeSSH(outputs))
+        path = self.folder / "ap_discovery.csv"
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            rows = list(reader)
+            header = reader.fieldnames
+        self.assertEqual(
+            header[:5],
+            ["AP_Name", "New_Ethernet_MAC", "New_Serial", "Batch", "Review"],
+        )
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[1]["Review"])
+        for row in rows:
+            self.assertEqual(row["Batch"], "")
+
     def test_detail_failure_does_not_end_run(self):
         outputs = make_outputs()
         outputs["show ap name AP2 config general"] = TimeoutError("read timed out")

@@ -602,6 +602,67 @@ class FullLifecycle(LifecycleBase):
                 self.assertEqual(self.prompted, 0)
 
 
+class BatchColumn(LifecycleBase):
+    """Batch is a hand-filled column that lifecycle must accept and keep."""
+
+    BATCHES = ("1", "HQ-01", "Hartford-01")
+    WITH_BATCH = (
+        *HEADERS[: HEADERS.index("New_Serial") + 1],
+        "Batch",
+        *HEADERS[HEADERS.index("New_Serial") + 1 :],
+    )
+
+    def write_rows(self, headers, batches):
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            base = next(csv.DictReader(f))
+        rows = []
+        for i, batch in enumerate(batches):
+            row = dict(base)
+            if i:  # extra rows are not mapped to a new AP; lifecycle skips them
+                row.update(
+                    AP_Name=f"AP-OTHER{i}",
+                    Ethernet_MAC=f"0010.2030.40{i}0",
+                    New_Ethernet_MAC="",
+                    IP=f"192.0.2.{10 + i}",
+                )
+            if batch is not None:
+                row["Batch"] = batch
+            rows.append(row)
+        with self.csv.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=headers)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def read_back(self):
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            return reader.fieldnames, list(reader)
+
+    def test_required_does_not_include_batch(self):
+        self.assertNotIn("Batch", ap_lifecycle.REQUIRED)
+
+    def test_verify_apply_keeps_batch_values_and_position(self):
+        self.write_rows(self.WITH_BATCH, self.BATCHES)
+        self.apply_step("stage", "STAGE 1")
+        self.wlc.join_new("198.51.100.20")
+        self.apply_step("verify", "VERIFY 1", image=IMAGE)
+        header, rows = self.read_back()
+        self.assertEqual(header, list(self.WITH_BATCH))
+        self.assertEqual(header.index("Batch"), header.index("New_Serial") + 1)
+        self.assertEqual([r["Batch"] for r in rows], list(self.BATCHES))
+        self.assertEqual(rows[0]["New_Serial"], "FCW0002BBBB")
+
+    def test_csv_without_batch_still_works(self):
+        header, rows = self.read_back()
+        self.assertNotIn("Batch", header)
+        self.apply_step("stage", "STAGE 1")
+        self.wlc.join_new("198.51.100.20")
+        self.apply_step("verify", "VERIFY 1", image=IMAGE)
+        header, rows = self.read_back()
+        self.assertNotIn("Batch", header)
+        self.assertEqual(rows[0]["New_Serial"], "FCW0002BBBB")
+
+
 class NothingSent(LifecycleBase):
     def test_preview_sends_nothing(self):
         out = self.run_mode("stage")
