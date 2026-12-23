@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ap_discovery
 import ap_lifecycle
 
 SCRIPT = Path(ap_lifecycle.__file__)
@@ -155,7 +156,7 @@ class FakeController:
         raise AssertionError(f"Unexpected command {cmd!r}")
 
 
-def write_csv(path, new_serial=""):
+def write_csv(path, new_serial="", review="Static IP - plan address handoff"):
     row = dict.fromkeys(HEADERS, "")
     row.update(
         AP_Name="AP-OLD",
@@ -173,7 +174,7 @@ def write_csv(path, new_serial=""):
         Mask="255.255.255.0",
         Gateway="192.0.2.1",
         Tag_Source="Static",
-        Review="Static IP - plan address handoff",
+        Review=review,
     )
     with path.open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=HEADERS)
@@ -365,6 +366,76 @@ class NothingSent(LifecycleBase):
         self.assertIn("blocked", str(ctx.exception))
         self.assertEqual(self.prompted, 0)
         self.assertEqual(self.wlc.changes, [])
+
+
+class MissingLocationReview(LifecycleBase):
+    def set_review(self, review):
+        write_csv(self.csv, review=review)
+
+    def test_accepted_notes_plan_normally(self):
+        for review in (
+            "Missing Location",
+            "Missing Location | Static IP - plan address handoff",
+        ):
+            with self.subTest(review=review):
+                self.set_review(review)
+                out = self.run_mode("stage")
+                self.assertIn("PREVIEW", out)
+                self.assertEqual(self.wlc.changes, [])
+
+    def test_other_notes_refused_with_nothing_sent(self):
+        for review in (
+            "Missing IP, Location",
+            "Missing Location, IP",
+            "Missing Location | Registration unverified",
+            "Detail lookup failed: OSError | Missing Location",
+        ):
+            with self.subTest(review=review):
+                self.set_review(review)
+                with self.assertRaises(ValueError):
+                    self.run_mode("stage", apply=True, answer="STAGE 1")
+                self.assertEqual(self.prompted, 0)
+                self.assertEqual(self.wlc.changes, [])
+
+    def test_discovery_wording_for_ap_without_location_is_accepted(self):
+        class FakeSsh:
+            def send_command(self, command, read_timeout=None):
+                if command == "show ap summary":
+                    return (
+                        "Number of APs: 1\n"
+                        f"AP-OLD 2 C9117AXI-B {OLD_MAC} {OLD_RADIO} "
+                        "default 192.0.2.10 Registered\n"
+                    )
+                if command == "show ap tag summary":
+                    return f"AP-OLD {OLD_MAC} {' '.join(PROD)} No Static\n"
+                if command == "show ap name AP-OLD config general":
+                    return (
+                        "Cisco AP Name : AP-OLD\n"
+                        "AP Serial Number : FCW0001AAAA\n"
+                        "AP Mode : Local\n"
+                        "IP Address : 192.0.2.10\n"
+                        "IP Address Configuration : Static\n"
+                    )
+                raise AssertionError(f"Unexpected command {command!r}")
+
+        folder = self.dir / "discovery"
+        folder.mkdir()
+        args = Namespace(model="C9117AXI", limit=None, raw=False, host="host.example")
+        with contextlib.redirect_stdout(io.StringIO()):
+            ap_discovery.collect(FakeSsh(), args, folder)
+        with (folder / "ap_discovery.csv").open(encoding="utf-8-sig", newline="") as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual(
+            row["Review"], "Missing Location | Static IP - plan address handoff"
+        )
+        row["New_Ethernet_MAC"] = NEW_MAC
+        mapped = folder / "mapped.csv"
+        with mapped.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerow(row)
+        _, _, chosen = ap_lifecycle.read_csv(mapped, [])
+        self.assertEqual([r["AP_Name"] for r in chosen], ["AP-OLD"])
 
 
 class IgnoreRules(unittest.TestCase):

@@ -98,7 +98,11 @@ def read_csv(path, only):
                 r["Model"].upper().startswith("C9117AXI") and r["Tag_Source"].lower() == "static",
                 f"{n}: expected static-tagged C9117AXI",
             )
-            check(r["Review"] in ("", "Static IP - plan address handoff"), f"{n}: {r['Review']}")
+            notes = r["Review"].split(" | ") if r["Review"] else []
+            check(
+                all(x in ("Missing Location", "Static IP - plan address handoff") for x in notes),
+                f"{n}: {r['Review']}",
+            )
             check(prod(r)[1] != STAGE[1], "Staging policy cannot be production policy")
             chosen.append(r)
     check(
