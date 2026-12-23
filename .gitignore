@@ -250,3 +250,8 @@ credentials.json
 
 # AP discovery reports (may contain device data)
 ap_reports/
+
+# AP lifecycle run output (holds live device data)
+ap_discovery.csv
+ap_logs/
+cisco_ios/AP/.*.tmp
