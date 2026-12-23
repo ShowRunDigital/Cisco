@@ -264,7 +264,7 @@ def plan(c, r, mode, image):
     target = prod(r)
     live, cfg = c.live, c.cfg
     check(not any(new == a[3] for a in live.values()), "Replacement is a live radio MAC")
-    if mode != "cleanup" or old in cfg:
+    if mode not in ("cleanup", "validate") or old in cfg:
         check(old in cfg and mapped(cfg[old]) == target, "Original static tags absent or changed")
     current = mapped(cfg[new]) if new in cfg else None
 
@@ -435,8 +435,6 @@ def run(a, ssh):
 
 
 def main():
-    from netmiko import ConnectHandler
-
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = p.add_mutually_exclusive_group(required=True)
     for mode in MODES:
@@ -448,6 +446,8 @@ def main():
     p.add_argument("--image", help="Exact expected AP Software Version, mandatory for --verify --apply")
     p.add_argument("--apply", action="store_true", help="Execute after interactive confirmation")
     a = p.parse_args()
+    from netmiko import ConnectHandler
+
     check(not (a.apply and a.mode == "validate"), "--validate is read-only")
     read_csv(a.csv, a.only)
     a.host = a.host or input("WLC IP or hostname: ").strip()
