@@ -106,7 +106,9 @@ def collect(ssh, args, folder):
         raise ValueError("No AP rows parsed. Check permissions and --raw output.")
     count = re.search(r"Number of APs\s*:\s*(\d+)", summary, re.I)
     warnings = []
-    if count and int(count[1]) != len(aps):
+    if not count:
+        warnings.append(f"No 'Number of APs' line in summary; parsed count {len(aps)} could not be checked")
+    elif int(count[1]) != len(aps):
         warnings.append(f"Controller reports {count[1]} APs, parsed {len(aps)}")
     print("Models parsed:", dict(Counter(a["Model"] for a in aps)))
     targets = [a for a in aps if a["Model"].upper().startswith(args.model.upper())]
@@ -138,8 +140,12 @@ def collect(ssh, args, folder):
             if names[name] != 1 or addresses[eth] != 1:
                 issues.append("Duplicate name or Ethernet MAC")
             elif re.fullmatch(r"[A-Za-z0-9_.:-]+", name):
-                result = show(f"show ap name {name} config general", f"{index:03}_{eth}.txt")
-                details(row, result, issues)
+                try:
+                    result = show(f"show ap name {name} config general", f"{index:03}_{eth}.txt")
+                except Exception as error:  # noqa: BLE001 - one AP failing must not end the run
+                    issues.append(f"Detail lookup failed: {type(error).__name__}")
+                else:
+                    details(row, result, issues)
             else:
                 issues.append("Skipped CLI lookup for unusual AP name")
             if row["State"].lower() != "registered":
