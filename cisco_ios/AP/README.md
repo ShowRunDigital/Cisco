@@ -149,7 +149,7 @@ Enter `New_Ethernet_MAC` for the APs you are replacing. Save as CSV. Close Excel
 
 Physical: the new AP is **not** connected yet, or at least not joined.
 
-Preconditions: the old AP is joined and registered, its live name, model, serial, tags (Static, not misconfigured) and addressing match the CSV, `AP-STAGING` has zero WLAN-policy maps, and the new MAC is not on the controller. The old AP's `ap <mac>` block on the controller must exist, contain only the three tag lines, and match the CSV tags. If the new MAC already has a block, it must hold the staging tags exactly; any other tags refuse the row. A block that is already staged gives `PASS / no change`. `--image` is ignored here.
+Preconditions: the old AP is joined and registered, its live name, model, serial, tags (Static, not misconfigured) and addressing match the CSV, `AP-STAGING` has zero WLAN-policy maps, and the new MAC is not on the controller. The row's CSV `IP`, `Mask` and `Gateway` must be valid for both DHCP and static rows: `IP_Method` is `DHCP` or static, `Mask` is a dotted contiguous netmask with prefix 30 or shorter, `IP` and `Gateway` are usable hosts of that subnet, and `IP` differs from `Gateway`. Otherwise the row is `BLOCKED` and the message names the field. Discovery does not flag a blank `Mask` or `Gateway`, so this is where it is caught. CSV `Mode` must be non-empty and equal (any case) to the old AP's live mode. For a DHCP row the old AP must be live DHCP with an address that is a usable host in the CSV subnet (it may differ from the CSV `IP`), not the gateway, with live mask and gateway equal to the CSV. Static rows keep the existing comparison. The prefix must be between /8 and /30. For a static row, stage also refuses if another joined AP (any AP other than the old one) already shows the CSV `IP` in `show ap summary`; this only sees APs that are joined. A DHCP AP whose current live address is outside the CSV subnet (for example after a VLAN change) is refused at stage. Stage looks only at the CSV and the old AP; the replacement's lab network is never checked here. `--verify` and `--provision` do not apply the DHCP CSV checks above (a DHCP row with a blank `Mask` or `Gateway` still passes them); static rows still go through the existing static IP, mask and gateway validation there. The old AP's `ap <mac>` block on the controller must exist, contain only the three tag lines, and match the CSV tags. If the new MAC already has a block, it must hold the staging tags exactly; any other tags refuse the row. A block that is already staged gives `PASS / no change`. `--image` is ignored here.
 
 What changes: a new `ap <new-mac>` block with `site-tag default-site-tag`, `policy-tag AP-STAGING`, `rf-tag default-rf-tag`. Recovery: `no ap <new-mac>`.
 
@@ -202,7 +202,7 @@ Preconditions:
 - The new AP is joined and registered, with the production tags (Static, not misconfigured).
 - Its serial equals `New_Serial` and its name is `STG-<MAC>` or already the old name.
 - Its mode equals the CSV `Mode`.
-- DHCP rows: it holds a DHCP address. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
+- DHCP rows: it holds a DHCP address that is a usable host in the CSV's subnet (`IP` and `Mask`), is not the gateway, and comes with the CSV's `Mask` and `Gateway`. The address may differ from the CSV `IP`. A blank or invalid `IP`, `Mask` or `Gateway` in the CSV, or a missing value on the live AP, blocks the row and nothing is sent. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
 
 What changes: rename to the old AP's name; if the CSV says static, `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial before sending the IP command. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
 
@@ -215,7 +215,7 @@ python3 cisco_ios/AP/ap_lifecycle.py --cutover --csv $CSV --host <controller-ip>
 
 Physical: wait for the AP to rejoin. Read-only; no `--apply`.
 
-It checks the same things as cutover and also requires the name to be the old name and the addressing to be final. A pass prints `PASS / no change` and `Read-only run complete.` If the old AP's block is still on the controller, it must still match the CSV.
+It checks the same things as cutover (including the DHCP subnet, mask and gateway check) and also requires the name to be the old name and the addressing to be final. A pass prints `PASS / no change` and `Read-only run complete.` If the old AP's block is still on the controller, it must still match the CSV.
 
 ```
 python3 cisco_ios/AP/ap_lifecycle.py --validate --csv $CSV --host <controller-ip> --only AP-OLD-01
@@ -223,7 +223,7 @@ python3 cisco_ios/AP/ap_lifecycle.py --validate --csv $CSV --host <controller-ip
 
 ### Step 8. Cleanup
 
-Preconditions: you have accepted the AP in service and the rollback window is closed. All the validate checks pass.
+Preconditions: you have accepted the AP in service and the rollback window is closed. All the validate checks pass. The DHCP subnet, mask and gateway check applies here too.
 
 What changes: `no ap <old-mac>`, which removes the old AP's static tag block. If it is already gone, the row is `PASS`. Recovery: re-create the block with the production tags (the script prints the commands).
 

@@ -184,11 +184,56 @@ def tag_commands(addr, tags):
     return ["ap " + addr, *[f"{k} {v}" for k, v in zip(KEYS, tags)], "exit"]
 
 
-def addressing(r, info):
+def csv_addressing(r):
+    """Sanity-check the CSV IP, Mask and Gateway; return the subnet. Names the failing field."""
+    method = r["IP_Method"].lower()
+    check(method == "dhcp" or method.startswith("static"), f"Unknown IP_Method {r['IP_Method']!r}")
+    mask = r["Mask"]
+    try:
+        netmask = ipaddress.IPv4Network(f"0.0.0.0/{mask}").netmask
+    except ValueError:
+        netmask = None
+    check(netmask is not None and str(netmask) == mask, f"CSV Mask {mask!r} missing or not a dotted netmask")
+    addrs = {}
+    for k in ("IP", "Gateway"):
+        try:
+            addrs[k] = ipaddress.IPv4Address(r[k])
+        except ValueError:
+            raise ValueError(f"CSV {k} {r[k]!r} missing or invalid") from None
+    net = ipaddress.IPv4Network(f"{r['IP']}/{mask}", strict=False)
+    check(8 <= net.prefixlen <= 30, f"CSV Mask {mask} prefix outside /8 to /30")
+    for k, a in addrs.items():
+        check(
+            a in net and a not in (net.network_address, net.broadcast_address),
+            f"CSV {k} {r[k]} is not a usable host in the CSV subnet",
+        )
+    check(addrs["IP"] != addrs["Gateway"], "CSV IP equals Gateway")
+    return net
+
+
+def dhcp_destination(r, info):
+    net = csv_addressing(r)
+    gw = r["Gateway"]
+    a = ipaddress.IPv4Address(info["ip"])
+    check(
+        a in net and a not in (net.network_address, net.broadcast_address),
+        "DHCP address outside usable destination subnet; verify location",
+    )
+    check(info["ip"] != gw, "DHCP address is the gateway")
+    check(
+        info["mask"] == r["Mask"] and info["gateway"] == gw,
+        "Check destination DHCP gateway and mask",
+    )
+
+
+def addressing(r, info, original=False):
+    """Default is strict (replacement, and old AP at stage). original=True: verify/provision."""
     method = r["IP_Method"].lower()
     if method == "dhcp":
         check(ipaddress.IPv4Address(info["ip"]) != ipaddress.IPv4Address(0), "No DHCP address")
         check(info["method"] == "dhcp", "Expected DHCP")
+        if not original:
+            dhcp_destination(r, info)
         return None
     check(method.startswith("static"), "Unknown address method")
     ip, mask, gw = (r[k] for k in ("IP", "Mask", "Gateway"))
@@ -279,7 +324,21 @@ def plan(c, r, mode, image):
         check(old in live and live[old][:2] == (n, r["Model"].upper()), "Check original AP identity")
         original = c.joined(old, target, "C9117AXI")
         check(original["serial"] == r["Serial"], "Original serial mismatch")
-        check(addressing(r, original) is None, "Original addressing differs from inventory")
+        if mode == "stage":
+            csv_addressing(r)
+            check(
+                r["Mode"] and original["mode"] and original["mode"].lower() == r["Mode"].lower(),
+                "CSV Mode missing or differs from the original AP's live mode",
+            )
+            check(
+                not r["IP_Method"].lower().startswith("static")
+                or not any(k != old and r["IP"] in v[2].split() for k, v in live.items()),
+                "Another joined AP already uses the CSV IP",
+            )
+        check(
+            addressing(r, original, original=mode != "stage") is None,
+            "Original addressing differs from inventory",
+        )
     if mode in ("stage", "verify"):
         c.empty_policy()
     if mode == "stage":

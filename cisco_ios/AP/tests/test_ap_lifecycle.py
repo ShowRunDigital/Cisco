@@ -191,6 +191,15 @@ class LifecycleBase(unittest.TestCase):
         write_csv(self.csv)
         self.wlc = FakeController()
 
+    def set_csv(self, **values):
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        rows[0].update({"IP_Method": "DHCP", **values})
+        with self.csv.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=HEADERS)
+            writer.writeheader()
+            writer.writerows(rows)
+
     def run_mode(self, mode, apply=False, answer=None, only=None, image=None):
         args = Namespace(
             csv=self.csv,
@@ -216,6 +225,255 @@ class LifecycleBase(unittest.TestCase):
         before = len(self.wlc.changes)
         self.run_mode(mode, apply=True, answer=phrase, image=image)
         return self.wlc.changes[before:]
+
+
+class DhcpRows(LifecycleBase):
+    """DHCP rows: the replacement is checked against the CSV subnet."""
+
+    def at_destination(self, mode, ip="192.0.2.50", live=None, **csv_values):
+        """Old AP gone, replacement joined with live overrides, CSV overrides."""
+        w = self.wlc
+        w.aps[OLD_MAC]["method"] = "DHCP"
+        w.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, PROD))
+        w.unplug(OLD_MAC)
+        w.join_new(ip)
+        w.aps[NEW_MAC]["name"] = TEMP if mode == "cutover" else "AP-OLD"
+        w.aps[NEW_MAC].update(live or {})
+        write_csv(self.csv, new_serial="FCW0002BBBB")
+        self.set_csv(**csv_values)
+
+    def expected(self, mode):
+        return {
+            "cutover": [f"ap name {TEMP} name AP-OLD"],
+            "validate": [],
+            "cleanup": [[f"no ap {OLD_MAC}"]],
+        }[mode]
+
+    def run_applied(self, mode):
+        phrase = {"cutover": "CUTOVER 1", "cleanup": "CLEANUP 1"}.get(mode)
+        if mode == "validate":
+            self.run_mode(mode)
+        else:
+            self.run_mode(mode, apply=True, answer=phrase)
+
+    def test_different_host_ip_in_subnet_passes(self):
+        for mode in ("cutover", "validate", "cleanup"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.at_destination(mode, ip="192.0.2.77")
+                self.run_applied(mode)
+                self.assertEqual(self.wlc.changes, self.expected(mode))
+                self.assertNotIn("BLOCKED", self.output)
+
+    def assert_refused(self, live=None, ip="192.0.2.50", **csv_values):
+        for mode in ("cutover", "validate", "cleanup"):
+            with self.subTest(mode=mode, live=live, csv=csv_values, ip=ip):
+                self.setUp()
+                self.at_destination(mode, ip=ip, live=live, **csv_values)
+                with self.assertRaises(ValueError):
+                    self.run_applied(mode)
+                self.assertEqual(self.wlc.changes, [])
+                self.assertEqual(self.prompted, 0)
+                self.assertIn("BLOCKED", self.output)
+
+    def test_wrong_subnet_refused(self):
+        self.assert_refused(ip="198.51.100.20")
+        self.assert_refused(
+            ip="198.51.100.20", live={"mask": "255.255.255.0", "gw": "192.0.2.1"}
+        )
+
+    def test_wrong_mask_refused(self):
+        self.assert_refused(live={"mask": "255.255.0.0"})
+
+    def test_wrong_gateway_refused(self):
+        self.assert_refused(live={"gw": "192.0.2.2"})
+
+    def test_live_ip_not_usable_host_refused(self):
+        for ip in ("192.0.2.1", "192.0.2.0", "192.0.2.255", "0.0.0.0"):
+            self.assert_refused(ip=ip)
+
+    def test_missing_or_invalid_live_values_refused(self):
+        for key in ("ip", "mask", "gw"):
+            for bad in ("", "not-an-ip"):
+                self.assert_refused(live={key: bad})
+
+    def test_missing_or_invalid_csv_values_refused(self):
+        for key in ("IP", "Mask", "Gateway"):
+            for bad in ("", "not-an-ip"):
+                self.assert_refused(**{key: bad})
+
+    def test_csv_values_get_the_static_sanity_rules(self):
+        self.assert_refused(Mask="255.0.255.0")
+        self.assert_refused(Mask="24")
+        self.assert_refused(Mask="255.255.255.252", Gateway="192.0.2.9")
+        self.assert_refused(Mask="255.255.255.254")
+        self.assert_refused(Gateway="192.0.2.10")
+        self.assert_refused(Gateway="198.51.100.1")
+        self.assert_refused(Gateway="192.0.2.255")
+        self.assert_refused(IP="192.0.2.0")
+
+    def test_live_ip_equal_to_gateway_refused_even_if_csv_differs(self):
+        self.assert_refused(ip="192.0.2.1")
+
+    def test_verify_and_provision_keep_todays_original_ap_checks(self):
+        for blank in (False, True):
+            with self.subTest(blank=blank):
+                self.setUp()
+                w = self.wlc
+                w.aps[OLD_MAC]["method"] = "DHCP"
+                w.aps[OLD_MAC]["ip"] = "203.0.113.9"
+                w.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, STAGING))
+                self.set_csv(**({"Mask": "", "Gateway": ""} if blank else {}))
+                w.join_new("198.51.100.20")
+                self.assertEqual(
+                    self.apply_step("verify", "VERIFY 1", image=IMAGE),
+                    [f"ap name AP-LAB name {TEMP}"],
+                )
+                w.unplug(NEW_MAC)
+                self.assertEqual(
+                    self.apply_step("provision", "PROVISION 1")[0][1],
+                    "site-tag SITE-A",
+                )
+
+    def test_original_dhcp_ap_still_needs_dhcp_and_an_address(self):
+        for mode in ("verify", "provision"):
+            for live in ({"method": "Static"}, {"ip": "0.0.0.0"}):
+                with self.subTest(mode=mode, live=live):
+                    self.setUp()
+                    self.wlc.aps[OLD_MAC].update(method="DHCP")
+                    self.wlc.aps[OLD_MAC].update(live)
+                    self.wlc.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, STAGING))
+                    self.set_csv()
+                    with self.assertRaises(ValueError):
+                        self.run_mode(mode, apply=True)
+                    self.assertEqual(self.wlc.changes, [])
+                    self.assertIn("BLOCKED", self.output)
+
+
+class StageChecks(LifecycleBase):
+    """--stage checks the CSV addressing and mode against the old AP only."""
+
+    STAGE_CMD = (
+        f"ap {NEW_MAC}",
+        "site-tag default-site-tag",
+        "policy-tag AP-STAGING",
+        "rf-tag default-rf-tag",
+        "exit",
+    )
+
+    def stage_setup(self, dhcp, live=None, **csv_values):
+        if dhcp:
+            self.wlc.aps[OLD_MAC]["method"] = "DHCP"
+            self.wlc.aps[OLD_MAC].update(live or {})
+            self.set_csv(**csv_values)
+        else:
+            self.wlc.aps[OLD_MAC].update(live or {})
+            with self.csv.open(encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            rows[0].update(csv_values)
+            with self.csv.open("w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=HEADERS)
+                writer.writeheader()
+                writer.writerows(rows)
+
+    def stage_refused(self, dhcp, text=None, live=None, **csv_values):
+        self.setUp()
+        self.stage_setup(dhcp, live, **csv_values)
+        with self.assertRaises(ValueError):
+            self.run_mode("stage", apply=True)
+        self.assertEqual(self.wlc.changes, [])
+        self.assertEqual(self.prompted, 0)
+        self.assertIn("BLOCKED", self.output)
+        if text:
+            self.assertIn(text, self.output)
+
+    def stage_passes(self, dhcp, live=None, **csv_values):
+        self.setUp()
+        self.stage_setup(dhcp, live, **csv_values)
+        self.assertEqual(self.apply_step("stage", "STAGE 1"), [list(self.STAGE_CMD)])
+
+    def test_good_rows_pass(self):
+        self.stage_passes(False)
+        self.stage_passes(True)
+        self.stage_passes(True, live={"ip": "192.0.2.77"})
+        self.stage_passes(True, Mode="LOCAL")
+
+    def test_bad_csv_values_refused_for_dhcp_and_static(self):
+        for dhcp in (True, False):
+            for key in ("IP", "Mask", "Gateway"):
+                for bad in ("", "not-an-ip"):
+                    with self.subTest(dhcp=dhcp, key=key, bad=bad):
+                        self.stage_refused(dhcp, f"CSV {key}", **{key: bad})
+            cases = [
+                ("CSV Mask", {"Mask": "255.0.255.0"}),
+                ("CSV Mask", {"Mask": "24"}),
+                ("CSV Mask", {"Mask": "255.255.255.254"}),
+                ("CSV Gateway", {"Gateway": "198.51.100.1"}),
+                ("CSV Gateway", {"Gateway": "192.0.2.255"}),
+                ("CSV IP", {"IP": "192.0.2.0"}),
+                ("equals Gateway", {"Gateway": "192.0.2.10"}),
+            ]
+            for text, values in cases:
+                with self.subTest(dhcp=dhcp, values=values):
+                    self.stage_refused(dhcp, text, **values)
+
+    def test_static_ip_in_use_by_another_joined_ap_refused(self):
+        self.setUp()
+        self.wlc.aps[OTHER_MAC] = dict(
+            old_ap(), name="AP-OTHER", radio="0010.2030.4071", ip="192.0.2.10"
+        )
+        with self.assertRaises(ValueError):
+            self.run_mode("stage", apply=True)
+        self.assertEqual(self.wlc.changes, [])
+        self.assertEqual(self.prompted, 0)
+        self.assertIn("BLOCKED", self.output)
+
+    def test_static_old_ap_holding_its_own_ip_passes_with_neighbours(self):
+        self.setUp()
+        self.wlc.aps[OTHER_MAC] = dict(
+            old_ap(), name="AP-OTHER", radio="0010.2030.4071", ip="192.0.2.11"
+        )
+        self.assertEqual(self.apply_step("stage", "STAGE 1"), [list(self.STAGE_CMD)])
+
+    def test_absurdly_short_prefix_refused(self):
+        for dhcp in (True, False):
+            self.stage_refused(
+                dhcp, "prefix", Mask="254.0.0.0", Gateway="1.0.0.1", IP="1.0.0.10"
+            )
+            self.stage_refused(
+                dhcp, "prefix", Mask="0.0.0.0", Gateway="1.0.0.1", IP="1.0.0.10"
+            )
+
+    def test_unknown_ip_method_refused(self):
+        for method in ("", "bootp"):
+            with self.subTest(method=method):
+                self.stage_refused(False, "IP_Method", IP_Method=method)
+
+    def test_dhcp_old_ap_must_agree_with_csv(self):
+        self.stage_refused(True, live={"ip": "198.51.100.20"})
+        self.stage_refused(True, live={"mask": "255.255.0.0"})
+        self.stage_refused(True, live={"gw": "192.0.2.2"})
+        self.stage_refused(True, live={"ip": "192.0.2.1"})
+        self.stage_refused(True, live={"ip": "192.0.2.255"})
+        self.stage_refused(True, live={"method": "Static"})
+        self.stage_refused(True, live={"ip": "0.0.0.0"})
+
+    def test_static_old_ap_comparison_kept(self):
+        self.stage_refused(False, live={"gw": "192.0.2.2"})
+
+    def test_mode_must_be_present_and_match(self):
+        for mode in ("", "FlexConnect"):
+            with self.subTest(mode=mode):
+                self.stage_refused(True, "Mode", Mode=mode)
+                self.stage_refused(False, "Mode", Mode=mode)
+
+    def test_lab_network_not_required_to_match_production(self):
+        self.stage_passes(True)
+        self.wlc.join_new("198.51.100.20")
+        self.assertEqual(
+            self.apply_step("verify", "VERIFY 1", image=IMAGE),
+            [f"ap name AP-LAB name {TEMP}"],
+        )
 
 
 class FullLifecycle(LifecycleBase):
