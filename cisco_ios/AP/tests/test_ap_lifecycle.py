@@ -24,7 +24,24 @@ TEMP = "STG-001020304060"
 PROD = ("SITE-A", "POLICY-A", "RF-A")
 STAGING = ("default-site-tag", "AP-STAGING", "default-rf-tag")
 IMAGE = "17.9.4.27"
+STATIC_CMD = (
+    "ap name AP-OLD static-ip ip-address 192.0.2.10 "
+    "netmask 255.255.255.0 gateway 192.0.2.1"
+)
 HEADERS = ap_lifecycle.REQUIRED
+
+
+def old_ap():
+    return {
+        "name": "AP-OLD",
+        "model": "C9117AXI-B",
+        "radio": OLD_RADIO,
+        "serial": "FCW0001AAAA",
+        "ip": "192.0.2.10",
+        "method": "Static",
+        "mask": "255.255.255.0",
+        "gw": "192.0.2.1",
+    }
 
 
 class FakeController:
@@ -32,32 +49,21 @@ class FakeController:
 
     def __init__(self):
         self.cfg = {OLD_MAC: dict(zip(ap_lifecycle.KEYS, PROD))}
-        self.aps = {
-            OLD_MAC: dict(
-                name="AP-OLD",
-                model="C9117AXI-B",
-                radio=OLD_RADIO,
-                serial="FCW0001AAAA",
-                ip="192.0.2.10",
-                method="Static",
-                mask="255.255.255.0",
-                gw="192.0.2.1",
-            )
-        }
+        self.aps = {OLD_MAC: old_ap()}
         self.reads = []
         self.changes = []
 
     def join_new(self, ip):
-        self.aps[NEW_MAC] = dict(
-            name="AP-LAB",
-            model="CW9166I-B",
-            radio=NEW_RADIO,
-            serial="FCW0002BBBB",
-            ip=ip,
-            method="DHCP",
-            mask="255.255.255.0",
-            gw="192.0.2.1" if ip.startswith("192.0.2.") else "198.51.100.1",
-        )
+        self.aps[NEW_MAC] = {
+            "name": "AP-LAB",
+            "model": "CW9166I-B",
+            "radio": NEW_RADIO,
+            "serial": "FCW0002BBBB",
+            "ip": ip,
+            "method": "DHCP",
+            "mask": "255.255.255.0",
+            "gw": "192.0.2.1" if ip.startswith("192.0.2.") else "198.51.100.1",
+        }
 
     def unplug(self, addr):
         del self.aps[addr]
@@ -189,12 +195,14 @@ class LifecycleBase(unittest.TestCase):
             image=image,
         )
         replies = [answer] if answer is not None else []
-        with mock.patch("builtins.input", side_effect=replies) as ask:
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                try:
-                    ap_lifecycle.run(args, self.wlc)
-                finally:
-                    self.prompted = ask.call_count
+        with (
+            mock.patch("builtins.input", side_effect=replies) as ask,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            try:
+                ap_lifecycle.run(args, self.wlc)
+            finally:
+                self.prompted = ask.call_count
         return out.getvalue()
 
     def apply_step(self, mode, phrase, image=None):
@@ -250,8 +258,7 @@ class FullLifecycle(LifecycleBase):
             self.apply_step("cutover", "CUTOVER 1"),
             [
                 f"ap name {TEMP} name AP-OLD",
-                "ap name AP-OLD static-ip ip-address 192.0.2.10 "
-                "netmask 255.255.255.0 gateway 192.0.2.1",
+                STATIC_CMD,
             ],
         )
 
@@ -301,16 +308,7 @@ class FullLifecycle(LifecycleBase):
         self.to_cleaned()
         self.wlc.unplug(NEW_MAC)
         self.wlc.cfg.pop(NEW_MAC)
-        self.wlc.aps[OLD_MAC] = dict(
-            name="AP-OLD",
-            model="C9117AXI-B",
-            radio=OLD_RADIO,
-            serial="FCW0001AAAA",
-            ip="192.0.2.10",
-            method="Static",
-            mask="255.255.255.0",
-            gw="192.0.2.1",
-        )
+        self.wlc.aps[OLD_MAC] = old_ap()
         with self.assertRaises(ValueError):
             self.run_mode("stage", apply=True, answer="STAGE 1")
         self.assertEqual(self.wlc.changes, [])
@@ -344,6 +342,7 @@ class HelpWithoutNetmiko(unittest.TestCase):
     def test_help_exits_zero(self):
         done = subprocess.run(
             [sys.executable, str(SCRIPT), "--help"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=60,
