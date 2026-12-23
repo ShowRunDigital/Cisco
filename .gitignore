@@ -247,3 +247,6 @@ credentials.json
 .goblin-state/
 .claude/settings.json.bak-*
 # goblin-gitignore:end
+
+# AP discovery reports (may contain device data)
+ap_reports/
