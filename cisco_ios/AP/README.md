@@ -73,7 +73,7 @@ Give exactly one mode. None, or more than one, is a usage error (exit 2).
 | `--host HOST` | Prompts `WLC IP or hostname:`. |
 | `--username USERNAME` | Prompts `SSH username:`. |
 | `--only ONLY` | All rows that have a `New_Ethernet_MAC`. Repeat for several APs. Give the **old AP name**, exact case. A name that is not in the CSV, or has no `New_Ethernet_MAC`, stops the run before it connects. |
-| `--image IMAGE` | No version pinned. Required for `--verify --apply`. When given in any mode, the AP's reported software version must equal it exactly. |
+| `--image IMAGE` | No version pinned. Required for `--verify --apply`. In `--verify`, `--cutover`, `--validate` and `--cleanup`, a given value must equal the AP's reported version exactly (those modes also always require the version to look like `17.12.5.41`). `--stage` and `--provision` ignore it. |
 | `--apply` | Preview only: shows the commands and recovery commands, changes nothing. With it, the script asks you to type a confirmation phrase, then executes. |
 | `-h`, `--help` | Prints help and exits 0. |
 
@@ -109,7 +109,7 @@ Row (only rows with a `New_Ethernet_MAC`, and in `--only` if you used it):
 
 - `Model` does not start with `C9117AXI`.
 - `Tag_Source` is not `Static`. Lifecycle works by writing `ap <mac>` blocks, so it only handles APs that are statically tagged.
-- `Review` is anything other than empty or `Static IP - plan address handoff`. Discovery fills `Review` when it sees something odd (see [the checks list](#discovery-review-messages)). Fix the cause and re-run discovery. Blanking the cell by hand overrides discovery's finding, so only do that after you have looked at the reason yourself.
+- `Review` has any note other than `Missing Location` and `Static IP - plan address handoff`. Notes are separated by ` | `; empty, either note alone, or both together pass (this follows the change in #44). Anything else, such as `Registration unverified` or `Missing IP, Location`, blocks the row. Discovery fills `Review` when it sees something odd (see [the checks list](#discovery-review-messages)). Fix the cause and re-run discovery. Blanking the cell by hand overrides discovery's finding, so only do that after you have looked at the reason yourself.
 - The policy tag is `AP-STAGING`.
 - A tag or AP name contains characters other than letters, digits and `_ . : -`.
 
@@ -123,7 +123,7 @@ One blocked row stops the whole run before any change is sent. Use `--only` to i
 - Discovery puts a `'` in front of any device-supplied value that starts with `=`, `+`, `-` or `@`, so Excel does not evaluate it as a formula. The apostrophe is real text in the file.
 
 <a id="discovery-review-messages"></a>
-Discovery `Review` messages: `WLC reports tag misconfiguration`, `No verified tag row for name and Ethernet MAC`, `Duplicate name or Ethernet MAC`, `Skipped CLI lookup for unusual AP name`, `Detail lookup failed: <ErrorType>`, `Missing or mismatched detail name`, `<Tag> changed during scan`, `Registration unverified`, `Missing <fields>` (any of `Site_Tag`, `Policy_Tag`, `RF_Tag`, `Mode`, `Serial`, `IP`, `IP_Method`, `Location`), and `Static IP - plan address handoff` (informational; lifecycle accepts it). Note that an AP with no location configured gets `Missing Location` and is blocked by lifecycle, although lifecycle never uses location.
+Discovery `Review` messages: `WLC reports tag misconfiguration`, `No verified tag row for name and Ethernet MAC`, `Duplicate name or Ethernet MAC`, `Skipped CLI lookup for unusual AP name`, `Detail lookup failed: <ErrorType>`, `Missing or mismatched detail name`, `<Tag> changed during scan`, `Registration unverified`, `Missing <fields>` (any of `Site_Tag`, `Policy_Tag`, `RF_Tag`, `Mode`, `Serial`, `IP`, `IP_Method`, `Location`), and `Static IP - plan address handoff`. Lifecycle accepts only `Missing Location` and `Static IP - plan address handoff`; it never uses the location. Note that discovery lists the missing fields as one note, for example `Missing IP, Location`, which is **not** accepted. Only `Missing Location` exactly is.
 
 ## 5. Workflow
 
@@ -139,7 +139,7 @@ Each apply step re-reads the controller and re-builds its plan for each AP. If a
 python3 cisco_ios/AP/ap_discovery.py --host <controller-ip> --limit 3
 ```
 
-Exit 0 is clean. Exit 2 means look at `run.txt` and the `Review` column.
+Exit 0 is clean. Exit 2 means look at `run.txt` and the `Review` column. **An AP with a static IP always gets the note `Static IP - plan address handoff`, so a fleet with any static-IP AP exits 2. That is expected, and lifecycle accepts that note.**
 
 ### Step 2. Fill in the CSV
 
@@ -149,7 +149,7 @@ Enter `New_Ethernet_MAC` for the APs you are replacing. Save as CSV. Close Excel
 
 Physical: the new AP is **not** connected yet, or at least not joined.
 
-Preconditions: the old AP is joined and registered, its live name, model, serial, tags (Static, not misconfigured) and addressing match the CSV, `AP-STAGING` has zero WLAN-policy maps, and the new MAC is not on the controller. The old AP's `ap <mac>` block on the controller must exist, contain only the three tag lines, and match the CSV tags.
+Preconditions: the old AP is joined and registered, its live name, model, serial, tags (Static, not misconfigured) and addressing match the CSV, `AP-STAGING` has zero WLAN-policy maps, and the new MAC is not on the controller. The old AP's `ap <mac>` block on the controller must exist, contain only the three tag lines, and match the CSV tags. If the new MAC already has a block, it must hold the staging tags exactly; any other tags refuse the row. A block that is already staged gives `PASS / no change`. `--image` is ignored here.
 
 What changes: a new `ap <new-mac>` block with `site-tag default-site-tag`, `policy-tag AP-STAGING`, `rf-tag default-rf-tag`. Recovery: `no ap <new-mac>`.
 
@@ -163,6 +163,8 @@ python3 cisco_ios/AP/ap_lifecycle.py --stage --csv $CSV --host <controller-ip> -
 Physical: connect the new 9166 to a switch port where it gets a DHCP address and can reach the controller. Wait for it to join.
 
 Preconditions: everything from step 3 still holds, the new AP is joined and registered with a model starting `CW9166`, it carries the staging tags, and its addressing is DHCP. The script reads its serial and software version. It does **not** upgrade the AP.
+
+Running `--verify` again on a row that is already done (the AP already named `STG-<MAC>`) does **not** show `PASS / no change`. It shows an empty `exec:` plan. With `--apply` it still asks for `VERIFY <n>`, copies the CSV to a new `_before_verify.csv`, sends no command, and rewrites the CSV. Harmless, but do not read it as a sign that something changed on the controller.
 
 What changes: the AP is renamed `STG-<MAC in capitals, no dots>`, and its serial is written to `New_Serial` in the CSV. Before it writes, it copies the CSV to `ap_logs/<stamp>_before_verify.csv`. The CSV is replaced through a temp file.
 
@@ -179,7 +181,7 @@ The rename is the only command sent. Check the `New_Serial` in the CSV against t
 
 Physical: **unplug the staged 9166** so it leaves the controller. The old AP stays in service.
 
-Preconditions: the new AP is not joined, `New_Serial` is filled, the old AP is still joined and unchanged.
+Preconditions: the new AP is not joined, `New_Serial` is filled, the old AP is still joined and unchanged (including its `ap <old-mac>` block, which must still match the CSV), and the new MAC's block holds either the staging tags or already the production tags (then `PASS / no change`). `--image` is ignored here.
 
 What changes: the new MAC's block gets the production tags from the CSV. Recovery: put the staging tags back.
 
@@ -195,10 +197,12 @@ Physical: **unplug the old AP** and install the 9166 at its location, on the old
 Preconditions:
 
 - The old AP is not on the controller, and no other AP has the old name.
+- The old AP's `ap <old-mac>` block still exists and matches the CSV. **Running `--cleanup` before `--cutover` therefore blocks cutover.**
+- The new MAC's block holds the production tags (run `--provision` first).
 - The new AP is joined and registered, with the production tags (Static, not misconfigured).
 - Its serial equals `New_Serial` and its name is `STG-<MAC>` or already the old name.
 - Its mode equals the CSV `Mode`.
-- DHCP rows: it holds a DHCP address. Static rows: its DHCP address, gateway and mask are in the CSV's subnet, and gateway and mask match the CSV. No other AP uses the target IP.
+- DHCP rows: it holds a DHCP address. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
 
 What changes: rename to the old AP's name; if the CSV says static, `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial before sending the IP command. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
 
@@ -267,9 +271,9 @@ Function and constant names, no line numbers. Search for them. `AP/ap_discovery.
 
 | To change | Where | Also change |
 | --- | --- | --- |
-| **Old AP model** (default `C9117AXI`) | Discovery: the `--model` default and help text in `main()`; docstring. No code change is needed to *use* another model with discovery, just `--model`. Lifecycle: `read_csv` (the `startswith("C9117AXI")` check and its message); `plan` (`c.joined(old, target, "C9117AXI")`); docstring. | Discovery's `--model` does **not** change lifecycle. The lifecycle prefix is hard-coded in `read_csv` and in `plan` (twice for the two APs, see next row). Tests: `old_ap()` model in `test_ap_lifecycle.py`; `write_csv` model; `make_outputs` / `summary_text` in `test_ap_discovery.py`. |
-| **New AP model** (`CW9166`) | Lifecycle `plan`: `c.joined(new, current, "CW9166")`. `Controller.joined` compares with `startswith`. | Tests: `FakeController.join_new` model (`CW9166I-B`). |
-| **Staging tag name** (`AP-STAGING`) | Lifecycle: constant `STAGE`; `Controller.empty_policy` (the command string and **both** regexes contain the name). | Docstring and this README. Tests: `STAGING` tuple, and `FakeController.show` (the exact command string and the `Policy Tag Name : AP-STAGING` output). `read_csv` and `plan` use `STAGE[1]`, no edit needed. |
+| **Old AP model** (default `C9117AXI`) | Discovery: the `--model` default and help text in `main()`; docstring. No code change is needed to *use* another model with discovery, just `--model`. Lifecycle: `read_csv` (the `startswith("C9117AXI")` check and the `expected static-tagged C9117AXI` message, one place); `plan` (`c.joined(old, target, "C9117AXI")`, one place); docstring. | Discovery's `--model` does **not** change lifecycle. The old-model prefix is hard-coded in `read_csv` and in `plan`. Tests: `old_ap()` model in `test_ap_lifecycle.py`; `write_csv` model; `make_outputs` / `summary_text` in `test_ap_discovery.py`. |
+| **New AP model** (`CW9166`) | Lifecycle `plan`: `c.joined(new, current, "CW9166")`, the only place. `Controller.joined` compares with `startswith`. | Tests: `FakeController.join_new` model (`CW9166I-B`). |
+| **Staging tag name** (`AP-STAGING`) | Lifecycle: constant `STAGE`; `Controller.empty_policy` (the command string and **both** regexes contain the name). | Lifecycle, every literal: the module docstring (two lines), `STAGE`, and in `Controller.empty_policy` the command string, the `Policy Tag Name` regex and the error message. `read_csv` and `plan` use `STAGE[1]`, no edit needed. Tests, three places: the `STAGING` tuple, `FakeController.show` (the command string and the `Policy Tag Name : AP-STAGING` output), and the expected `"policy-tag AP-STAGING"` command list in `test_stage_to_cleanup_sends_exact_commands`. Also this README. Checked by renaming the tag in a scratch copy: with the test's expected command left alone, that test fails; with all of the above changed, the lifecycle tests pass. |
 | **Default tag names** (`default-site-tag`, `default-policy-tag`, `default-rf-tag`) | Lifecycle: constant `DEFAULT`. `STAGE` takes its site and RF tags from it; `mapped` uses it for any tag line missing from an AP block. | Tests: `FakeController.block_tags` uses `ap_lifecycle.DEFAULT`, but the `STAGING` tuple is typed out by hand and must be edited too. |
 | **Software version label or format** | Discovery: `FIELDS["Software"]` (list of accepted labels). Lifecycle: `general`, the `version=get(...)` line (labels must be lower case, spaces single). Version pattern: the `re.fullmatch(r"\d+\.\d+\.\d+...")` check in `plan`. | Both parsers read the same `show ap name <n> config general` output but are separate code. Update both. Tests: `detail_text` (discovery), `FakeController.show` (lifecycle) and the `IMAGE` constant. |
 | **A parser that does not match your output** | Discovery: `SUMMARY`, `TAGS` (regexes), `parse_summary`, `parse_tags`, `details`, `FIELDS`. Lifecycle: `inventory` (summary regex and `Number of APs` count), `blocks` (running-config), `Controller.joined` (it splits `show ap tag summary` and requires columns 6 and 7 to be exactly `No`, `Static`), `general`, `Controller.empty_policy`, `Controller.snapshot` (the `show running-config | section` pattern). | Run with `--raw` and compare with the regex. Update the fake output in the tests to the real format, **then** fix the parser. |
@@ -308,7 +312,7 @@ These need no Netmiko and no network. Some tests call `git check-ignore`, so run
 | In `plan`: the original AP's tag block must exist and equal the CSV tags (except `cleanup` and `validate` after the block is gone). | It is the record of how the old AP was tagged, and the way back. `test_original_block_required_outside_cleanup_and_validate` guards it. |
 | `mapped`: any line in an AP block other than the three tags blocks the row. | Prevents `no ap <mac>` from deleting settings the script does not know about. |
 | `Controller.empty_policy`. | Stops an unverified staging tag from broadcasting SSIDs. |
-| `plan`: the new MAC must not be live, and must not be any live AP's radio MAC. | Avoids overwriting an AP that is already working. |
+| `plan`: the new MAC must not be any live AP's **radio** MAC (checked in every mode). In `stage` and `provision` it must also not be joined at all. | Avoids mapping a MAC that belongs to a working AP; and keeps staging and provisioning off an AP that is already live. |
 | `plan`: serial checks (`Serial`, `New_Serial`), name checks, "old AP not online" before cutover. | Makes sure the AP being renamed or given an IP is the one you think it is. |
 | `inventory`: the `Number of APs` count must equal the parsed rows. | A parser that silently drops APs would make every later check meaningless. |
 | `Controller.show`: stops on `%` error lines or `--More--`. | An error from the controller must not be read as empty output. |
@@ -320,8 +324,8 @@ These need no Netmiko and no network. Some tests call `git check-ignore`, so run
 
 - **Nothing has been run against a real controller.** No 9800, no 9117AXI, no 9166, no IOS XE 17.12.5.
 - **Parsers and field labels are untested against real output.** The regexes, the label lists in `FIELDS` and `general`, the `show ap tag summary` column layout, the `show running-config | section` result and the `Number of WLAN-POLICY maps` line are written from expectations, and the tests feed them text made up to match.
-- **Unknown whether `ap name <old> name <new>` or `ap name <name> static-ip ...` prompts for confirmation or reboots the AP.** The script sends each with no answer and treats a `%` line as an error. The syntax was checked on 2026-12-23 against the current Cisco 9800 command reference (https://www.cisco.com/c/en/us/td/docs/wireless/controller/9800/command-reference/b_wireless_cr.pdf). That document is not release-specific, so it does not confirm 17.12.5 behaviour.
+- **Unknown whether `ap name <old> name <new>` or `ap name <name> static-ip ...` prompts for confirmation or reboots the AP.** The script sends each with no answer and treats a `%` line as an error. The syntax was checked on 2026-12-23 against the current Cisco 9800 command reference (https://www.cisco.com/c/en/us/td/docs/wireless/controller/9800/command-reference/b_wireless_cr.pdf). That document is not release-specific, so it does not confirm 17.12.5 behaviour. The recovery commands `ap name <a> name <b>` and `ap name <n> no static-ip` were found in the same reference (syntax only, never run on a controller). No reference entry was found for `no ap <mac>`; it is assumed to be the standard `no` form of the `ap <mac>` command.
 - Whether `device_type="cisco_ios"` works cleanly against a 9800.
-- `main()` in both scripts (argument handling, prompts, the privileged-prompt check, connection) is not covered by any test. Only `--help` is.
+- `main()` in both scripts (argument handling, prompts, the privileged-prompt check, connection) is not covered by any test. Only the lifecycle `--help` is tested (`HelpWithoutNetmiko`). Discovery's is not.
 - **CI does not run these tests.** Only `cisco_ios/cat9300/tests` is wired in.
 - What the AP does with a rename or a static IP in terms of rejoin timing, and whether a controller-side change survives without `write memory`, were not observed.
