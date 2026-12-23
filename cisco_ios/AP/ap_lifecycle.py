@@ -201,7 +201,7 @@ def csv_addressing(r):
         except ValueError:
             raise ValueError(f"CSV {k} {r[k]!r} missing or invalid") from None
     net = ipaddress.IPv4Network(f"{r['IP']}/{mask}", strict=False)
-    check(net.prefixlen <= 30, f"CSV Mask {mask} prefix too long")
+    check(8 <= net.prefixlen <= 30, f"CSV Mask {mask} prefix outside /8 to /30")
     for k, a in addrs.items():
         check(
             a in net and a not in (net.network_address, net.broadcast_address),
@@ -329,6 +329,11 @@ def plan(c, r, mode, image):
             check(
                 r["Mode"] and original["mode"] and original["mode"].lower() == r["Mode"].lower(),
                 "CSV Mode missing or differs from the original AP's live mode",
+            )
+            check(
+                not r["IP_Method"].lower().startswith("static")
+                or not any(k != old and r["IP"] in v[2].split() for k, v in live.items()),
+                "Another joined AP already uses the CSV IP",
             )
         check(
             addressing(r, original, original=mode != "stage") is None,

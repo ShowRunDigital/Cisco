@@ -417,6 +417,33 @@ class StageChecks(LifecycleBase):
                 with self.subTest(dhcp=dhcp, values=values):
                     self.stage_refused(dhcp, text, **values)
 
+    def test_static_ip_in_use_by_another_joined_ap_refused(self):
+        self.setUp()
+        self.wlc.aps[OTHER_MAC] = dict(
+            old_ap(), name="AP-OTHER", radio="0010.2030.4071", ip="192.0.2.10"
+        )
+        with self.assertRaises(ValueError):
+            self.run_mode("stage", apply=True)
+        self.assertEqual(self.wlc.changes, [])
+        self.assertEqual(self.prompted, 0)
+        self.assertIn("BLOCKED", self.output)
+
+    def test_static_old_ap_holding_its_own_ip_passes_with_neighbours(self):
+        self.setUp()
+        self.wlc.aps[OTHER_MAC] = dict(
+            old_ap(), name="AP-OTHER", radio="0010.2030.4071", ip="192.0.2.11"
+        )
+        self.assertEqual(self.apply_step("stage", "STAGE 1"), [list(self.STAGE_CMD)])
+
+    def test_absurdly_short_prefix_refused(self):
+        for dhcp in (True, False):
+            self.stage_refused(
+                dhcp, "prefix", Mask="254.0.0.0", Gateway="1.0.0.1", IP="1.0.0.10"
+            )
+            self.stage_refused(
+                dhcp, "prefix", Mask="0.0.0.0", Gateway="1.0.0.1", IP="1.0.0.10"
+            )
+
     def test_unknown_ip_method_refused(self):
         for method in ("", "bootp"):
             with self.subTest(method=method):
