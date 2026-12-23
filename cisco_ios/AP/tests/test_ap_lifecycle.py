@@ -15,9 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ap_lifecycle
 
 SCRIPT = Path(ap_lifecycle.__file__)
+REPO = Path(__file__).resolve().parents[3]
 
 OLD_MAC = "0010.2030.4050"
 NEW_MAC = "0010.2030.4060"
+OTHER_MAC = "0010.2030.4070"
 NEW_RADIO = "0010.2030.4061"
 OLD_RADIO = "0010.2030.4051"
 TEMP = "STG-001020304060"
@@ -50,6 +52,7 @@ class FakeController:
     def __init__(self):
         self.cfg = {OLD_MAC: dict(zip(ap_lifecycle.KEYS, PROD))}
         self.aps = {OLD_MAC: old_ap()}
+        self.live_tags = {}
         self.reads = []
         self.changes = []
 
@@ -72,6 +75,8 @@ class FakeController:
         return "wlc#"
 
     def block_tags(self, addr):
+        if addr in self.live_tags:
+            return list(self.live_tags[addr])
         tags = dict(zip(ap_lifecycle.KEYS, ap_lifecycle.DEFAULT))
         tags.update(self.cfg.get(addr, {}))
         return [tags[k] for k in ap_lifecycle.KEYS]
@@ -203,6 +208,7 @@ class LifecycleBase(unittest.TestCase):
                 ap_lifecycle.run(args, self.wlc)
             finally:
                 self.prompted = ask.call_count
+                self.output = out.getvalue()
         return out.getvalue()
 
     def apply_step(self, mode, phrase, image=None):
@@ -304,14 +310,37 @@ class FullLifecycle(LifecycleBase):
         with self.assertRaises(ValueError):
             self.run_mode("validate")
 
-    def test_stage_requires_original_block_after_cleanup(self):
-        self.to_cleaned()
-        self.wlc.unplug(NEW_MAC)
-        self.wlc.cfg.pop(NEW_MAC)
-        self.wlc.aps[OLD_MAC] = old_ap()
-        with self.assertRaises(ValueError):
-            self.run_mode("stage", apply=True, answer="STAGE 1")
-        self.assertEqual(self.wlc.changes, [])
+    def absent_original(self, mode):
+        """Everything valid for MODE except the original AP's tag block."""
+        w = self.wlc
+        w.cfg.pop(OLD_MAC)
+        w.cfg[OTHER_MAC] = {"site-tag": "SITE-B"}
+        if mode in ("stage", "verify", "provision"):
+            w.live_tags[OLD_MAC] = PROD
+        if mode == "stage":
+            return
+        w.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, STAGING))
+        write_csv(self.csv, new_serial="FCW0002BBBB")
+        if mode == "verify":
+            w.join_new("198.51.100.20")
+        elif mode == "provision":
+            return
+        else:
+            w.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, PROD))
+            w.unplug(OLD_MAC)
+            w.join_new("192.0.2.50")
+            w.aps[NEW_MAC]["name"] = TEMP
+
+    def test_original_block_required_outside_cleanup_and_validate(self):
+        for mode in ("stage", "verify", "provision", "cutover"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.absent_original(mode)
+                with self.assertRaises(ValueError):
+                    self.run_mode(mode, apply=True, answer="X", image=IMAGE)
+                self.assertIn("Original static tags absent or changed", self.output)
+                self.assertEqual(self.wlc.changes, [])
+                self.assertEqual(self.prompted, 0)
 
 
 class NothingSent(LifecycleBase):
@@ -336,6 +365,38 @@ class NothingSent(LifecycleBase):
         self.assertIn("blocked", str(ctx.exception))
         self.assertEqual(self.prompted, 0)
         self.assertEqual(self.wlc.changes, [])
+
+
+class IgnoreRules(unittest.TestCase):
+    def ignored(self, path):
+        done = subprocess.run(
+            ["git", "-C", str(REPO), "check-ignore", "-q", path],
+            check=False,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertIn(done.returncode, (0, 1), done.stderr)
+        return done.returncode == 0
+
+    def test_run_output_ignored_and_tracked_csv_not(self):
+        stamp = "20260101_120000_000000"
+        for path in (
+            "cisco_ios/AP/ap_discovery.csv",
+            "cisco_ios/AP/ap_logs/x_before_verify.csv",
+            f"cisco_ios/AP/.{stamp}.tmp",
+            f"elsewhere/deep/.{stamp}.tmp",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.ignored(path))
+        for path in (
+            "cisco_ios/cat9300/devices.example.csv",
+            "nxos/devices_nxos.csv",
+            "cisco_ios/AP/.notes.tmp",
+            f"cisco_ios/AP/{stamp}.tmp",
+            f"cisco_ios/AP/.{stamp}.tmp.keep",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(self.ignored(path))
 
 
 class HelpWithoutNetmiko(unittest.TestCase):
