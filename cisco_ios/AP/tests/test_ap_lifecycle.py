@@ -353,13 +353,13 @@ class DhcpRows(LifecycleBase):
 class StageChecks(LifecycleBase):
     """--stage checks the CSV addressing and mode against the old AP only."""
 
-    STAGE_CMD = [
+    STAGE_CMD = (
         f"ap {NEW_MAC}",
         "site-tag default-site-tag",
         "policy-tag AP-STAGING",
         "rf-tag default-rf-tag",
         "exit",
-    ]
+    )
 
     def stage_setup(self, dhcp, live=None, **csv_values):
         if dhcp:
@@ -390,7 +390,7 @@ class StageChecks(LifecycleBase):
     def stage_passes(self, dhcp, live=None, **csv_values):
         self.setUp()
         self.stage_setup(dhcp, live, **csv_values)
-        self.assertEqual(self.apply_step("stage", "STAGE 1"), [self.STAGE_CMD])
+        self.assertEqual(self.apply_step("stage", "STAGE 1"), [list(self.STAGE_CMD)])
 
     def test_good_rows_pass(self):
         self.stage_passes(False)
