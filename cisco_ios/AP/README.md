@@ -73,6 +73,7 @@ Give exactly one mode. None, or more than one, is a usage error (exit 2).
 | `--host HOST` | Prompts `WLC IP or hostname:`. |
 | `--username USERNAME` | Prompts `SSH username:`. |
 | `--only ONLY` | All rows that have a `New_Ethernet_MAC`. Repeat for several APs. Give the **old AP name**, exact case. A name that is not in the CSV, or has no `New_Ethernet_MAC`, stops the run before it connects. |
+| `--batch LABEL` | No batch filter: all rows that have a `New_Ethernet_MAC`. Repeat for several batches. Selects rows whose `Batch` cell equals the label, exact case, after trimming spaces (`1` is not `01`). Combined with `--only`, a row must match both. See [Running one batch](#running-one-batch). |
 | `--image IMAGE` | No version pinned. Required for `--verify --apply`. In `--verify`, `--cutover`, `--validate` and `--cleanup`, a given value must equal the AP's reported version exactly (those modes also always require the version to look like `17.12.5.41`). `--stage` and `--provision` ignore it. |
 | `--apply` | Preview only: shows the commands and recovery commands, changes nothing. With it, the script asks you to type a confirmation phrase, then executes. |
 | `-h`, `--help` | Prints help and exits 0. |
@@ -93,7 +94,7 @@ Do not re-run discovery and expect your edits to carry over. A new run writes a 
 | --- | --- | --- |
 | `New_Ethernet_MAC` | **You.** | The wired Ethernet MAC of the replacement 9166. Accepted as `0010.2030.4060`, `001020304060`, `00:10:20:30:40:60` or `00-10-20-30-40-60`. Must be a unicast, non-zero MAC. **Leave it blank for any AP you are not replacing yet.** Blank rows are skipped. |
 | `New_Serial` | **`--verify --apply`** writes it from the serial the new AP reports. | You do not need to fill it. `--provision` refuses a row where it is blank. `--cutover`, `--validate` and `--cleanup` require the live serial to equal it. If you fill it by hand, `--verify` requires the live serial to match. |
-| `Batch` | **You**, optional. | Column D, right after `New_Serial`. Blank by default; discovery never fills it. Type any label you like for your own grouping, such as `1`, `2`, `HQ-01` or `Hartford-01`. There is no format rule. **The scripts do not act on it:** lifecycle neither requires nor filters by it, and `--verify --apply` keeps it unchanged when it rewrites the CSV. An older CSV without the column still works. Re-running discovery writes a new file with `Batch` blank. |
+| `Batch` | **You**, optional. | Column D, right after `New_Serial`. Blank by default; discovery never fills it. Type any label you like for your own grouping, such as `1`, `2`, `HQ-01` or `Hartford-01`. There is no format rule. Lifecycle does not require the column, and an older CSV without it works as before. Only `--batch LABEL` uses it, to pick rows; without `--batch` it is ignored. `--verify --apply` keeps every row and column, `Batch` included, when it rewrites the CSV, whatever batch you ran. Re-running discovery writes a new file with `Batch` blank. |
 
 Do not edit any other column (`Batch`, above, is yours). The other columns are discovery's record of the old AP, and lifecycle checks the live controller against them. Other columns: `AP_Name`, `Model`, `Ethernet_MAC`, `Radio_MAC`, `State`, `Site_Tag`, `Policy_Tag`, `RF_Tag`, `Tag_Source`, `Misconfigured`, `Review`, and the detail fields (`Serial`, `Location`, `Mode`, `IP`, `IP_Method`, `Mask`, `Gateway`, `Join_Profile`, `Software`, `Power`, and primary, secondary and tertiary controller name and IP).
 
@@ -105,8 +106,9 @@ Whole file (nothing runs):
 - A malformed row (wrong number of cells).
 - Any row, mapped or not, with a blank or duplicate `AP_Name` (case-insensitive), an invalid `Ethernet_MAC`, an invalid non-blank `New_Ethernet_MAC`, a MAC used twice anywhere in `Ethernet_MAC` or `New_Ethernet_MAC`, or a static IP repeated.
 - No row has a `New_Ethernet_MAC`, or `--only` names an AP that does not.
+- With `--batch`: the CSV has no `Batch` column, a label is empty, or a label matches no row that has a `New_Ethernet_MAC` (even if another label does match), or an `--only` name is not in the selected batch. See [Running one batch](#running-one-batch).
 
-Row (only rows with a `New_Ethernet_MAC`, and in `--only` if you used it):
+Row (only rows with a `New_Ethernet_MAC`, and in `--only` and `--batch` if you used them):
 
 - `Model` does not start with `C9117AXI`.
 - `Tag_Source` is not `Static`. Lifecycle works by writing `ap <mac>` blocks, so it only handles APs that are statically tagged.
@@ -114,7 +116,7 @@ Row (only rows with a `New_Ethernet_MAC`, and in `--only` if you used it):
 - The policy tag is `AP-STAGING`.
 - A tag or AP name contains characters other than letters, digits and `_ . : -`.
 
-One blocked row stops the whole run before any change is sent. Use `--only` to isolate it.
+One blocked row stops the whole run before any change is sent. Use `--only` to isolate it. The whole-file checks above also cover rows outside the batch, so a CSV error in another batch still stops a batch run.
 
 ### Excel
 
@@ -131,6 +133,24 @@ Discovery `Review` messages: `WLC reports tag misconfiguration`, `No verified ta
 Run everything from the repo root, with the venv active. Use `CSV=ap_reports/<timestamp>/ap_discovery.csv` below as a stand-in for your path.
 
 Every lifecycle step is the same shape: run it **without** `--apply` first and read it, then run with `--apply` and type the phrase. The phrase is the mode in capitals, a space, and the number of APs that will change, for example `STAGE 1`. Anything else cancels and exits 1. APs that need no change are reported `PASS / no change` and are not counted. Add `--only AP-OLD-01` to every command to pilot one AP.
+
+<a id="running-one-batch"></a>
+### Running one batch
+
+Fill the `Batch` column by hand (for example `pilot`, `1`, `2`), then add `--batch LABEL` to every command of a step, preview and apply alike. Repeat it to run several batches together. Without `--batch` every row with a `New_Ethernet_MAC` is processed, as before.
+
+```
+python3 cisco_ios/AP/ap_lifecycle.py --stage --csv $CSV --host <controller-ip> --batch pilot
+python3 cisco_ios/AP/ap_lifecycle.py --stage --csv $CSV --host <controller-ip> --batch pilot --apply
+```
+
+- The match is exact and case-sensitive on the trimmed cell; there is no partial or numeric matching.
+- With `--only` too, a row must satisfy both. An `--only` name outside the selected batch stops the run.
+- It stops before it connects to the controller if the CSV has no `Batch` column, a label is empty or only spaces, or any label matches no row with a `New_Ethernet_MAC`.
+- Rows in the batch with no `New_Ethernet_MAC` are not processed. They are named (old AP name) in a warning shown in the preview and before the confirmation phrase, and written to the log. The run goes on.
+- The log and output show `Batch filter: ...` at the top.
+- Whole-CSV checks and per-row checks are unchanged, so an error in a row outside the batch still stops the run. `--verify --apply` rewrites the whole CSV, not only the batch.
+- A batch run is not all-or-nothing on the controller. See [After a stopped run](#after-a-stopped-run).
 
 Each apply step re-reads the controller and re-builds its plan for each AP. If anything changed since the preview, it stops with `Live state changed. Preview again.`
 
@@ -257,6 +277,7 @@ On exit 1 lifecycle prints `STOPPED: <ErrorType>: <reason>. Check live state bef
 | `<csv folder>/ap_logs/<stamp>_before_verify.csv` | lifecycle `--verify --apply` | Copy of the CSV made before it is rewritten. |
 | `<csv folder>/.<stamp>.tmp` | lifecycle `--verify --apply` | Temporary file, normally replaced at once. If a run stops at that moment it can stay. Delete it by hand. |
 
+<a id="after-a-stopped-run"></a>
 ### After a stopped run
 
 1. **Check live state first.** Do not assume the failing command did or did not take effect. Look at the AP on the controller (`show ap summary`, `show ap name <name> config general`, `show ap tag summary`, `show running-config | section ^ap`).

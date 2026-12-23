@@ -1,7 +1,8 @@
 """Catalyst 9800-40: 9117AXI -> 9166. Python 3.10+, pip install netmiko
 Run from the directory containing ap_discovery.csv, or specify --csv PATH.
 Preview each step first. Add --apply to execute; --validate is always read-only.
-Use --only OLD-NAME for a pilot, repeat for a batch. Blank MACs are skipped.
+Use --only OLD-NAME for a pilot, repeat for several. Blank MACs are skipped.
+Use --batch LABEL to run only rows whose Batch cell equals LABEL (repeatable).
 
   --stage       Before plugging in: map new wired MACs to empty AP-STAGING.
   --verify      While joined: inspect active software and serial, assign STG-MAC.
@@ -65,7 +66,27 @@ def prod(r):
     return tuple(token(r[k]) for k in ("Site_Tag", "Policy_Tag", "RF_Tag"))
 
 
-def read_csv(path, only):
+def batch_labels(batch):
+    labels = []
+    for label in batch or []:
+        label = label.strip()
+        check(label, "--batch label is empty")
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def unmapped_in_batch(rows, batch):
+    labels = batch_labels(batch)
+    return [
+        r["AP_Name"]
+        for r in rows
+        if labels and not r["New_Ethernet_MAC"] and r["Batch"] in labels
+    ]
+
+
+def read_csv(path, only, batch=None):
+    labels = batch_labels(batch)
     with path.open(encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fields = reader.fieldnames or []
@@ -74,6 +95,7 @@ def read_csv(path, only):
             "Need original discovery headers. Missing: " + str(set(REQUIRED) - set(fields)),
         )
         rows = list(reader)
+    check(not labels or "Batch" in fields, "--batch needs a Batch column in the CSV")
     names, used, addresses = set(), set(), set()
     chosen = []
     for r in rows:
@@ -92,7 +114,8 @@ def read_csv(path, only):
         if "static" in r["IP_Method"].lower() and r["IP"]:
             check(r["IP"] not in addresses, f"Repeated static IP: {r['IP']}")
             addresses.add(r["IP"])
-        if r["New_Ethernet_MAC"] and (not only or n in only):
+        in_batch = not labels or r.get("Batch") in labels
+        if r["New_Ethernet_MAC"] and (not only or n in only) and in_batch:
             token(n)
             check(
                 r["Model"].upper().startswith("C9117AXI") and r["Tag_Source"].lower() == "static",
@@ -105,9 +128,14 @@ def read_csv(path, only):
             )
             check(prod(r)[1] != STAGE[1], "Staging policy cannot be production policy")
             chosen.append(r)
+    for label in labels:
+        check(
+            any(r["New_Ethernet_MAC"] and r["Batch"] == label for r in rows),
+            f"--batch {label!r} matches no row with a New_Ethernet_MAC",
+        )
     check(
         chosen and set(only) <= {r["AP_Name"] for r in chosen},
-        "No mapped APs or unknown/unmapped --only name",
+        "No mapped APs or unknown/unmapped --only name (or not in the --batch selected)",
     )
     return fields, rows, chosen
 
@@ -438,7 +466,16 @@ def run(a, ssh):
     logfile = folder / f"{stamp}_{a.mode}.log"
     log(f"{a.host} {a.mode} {'APPLY' if a.apply else 'PREVIEW'} | {logfile}")
     baseline = path.read_bytes()
-    fields, rows, selected = read_csv(path, a.only)
+    batch = getattr(a, "batch", None) or []
+    fields, rows, selected = read_csv(path, a.only, batch)
+    if batch:
+        log("Batch filter: " + ", ".join(batch_labels(batch)))
+        skipped = unmapped_in_batch(rows, batch)
+        if skipped:
+            log(
+                f"WARNING: {len(skipped)} row(s) in the requested batch have no New_Ethernet_MAC "
+                "and are not processed: " + ", ".join(skipped)
+            )
     c = Controller(ssh)
     c.snapshot()
     plans, errors = [], 0
@@ -506,13 +543,19 @@ def main():
     p.add_argument("--host")
     p.add_argument("--username")
     p.add_argument("--only", action="append", default=[], help="Original AP name, repeatable")
+    p.add_argument(
+        "--batch",
+        action="append",
+        default=[],
+        help="Batch label, exact match, repeatable",
+    )
     p.add_argument("--image", help="Exact expected AP Software Version, mandatory for --verify --apply")
     p.add_argument("--apply", action="store_true", help="Execute after interactive confirmation")
     a = p.parse_args()
     from netmiko import ConnectHandler
 
     check(not (a.apply and a.mode == "validate"), "--validate is read-only")
-    read_csv(a.csv, a.only)
+    read_csv(a.csv, a.only, a.batch)
     a.host = a.host or input("WLC IP or hostname: ").strip()
     user = a.username or input("SSH username: ").strip()
     with ConnectHandler(

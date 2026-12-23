@@ -200,7 +200,9 @@ class LifecycleBase(unittest.TestCase):
             writer.writeheader()
             writer.writerows(rows)
 
-    def run_mode(self, mode, apply=False, answer=None, only=None, image=None):
+    def run_mode(
+        self, mode, apply=False, answer=None, only=None, image=None, batch=None
+    ):
         args = Namespace(
             csv=self.csv,
             mode=mode,
@@ -208,6 +210,7 @@ class LifecycleBase(unittest.TestCase):
             apply=apply,
             only=only or [],
             image=image,
+            batch=batch or [],
         )
         replies = [answer] if answer is not None else []
         with (
@@ -661,6 +664,332 @@ class BatchColumn(LifecycleBase):
         header, rows = self.read_back()
         self.assertNotIn("Batch", header)
         self.assertEqual(rows[0]["New_Serial"], "FCW0002BBBB")
+
+
+class BatchHelpers(LifecycleBase):
+    """Multi-AP CSV and fake controller builders for the --batch tests."""
+
+    HEAD = (
+        *HEADERS[: HEADERS.index("New_Serial") + 1],
+        "Batch",
+        *HEADERS[HEADERS.index("New_Serial") + 1 :],
+    )
+    # (name, batch, has New_Ethernet_MAC)
+    SPECS = (
+        ("AP-A1", "1", True),
+        ("AP-A2", "1", True),
+        ("AP-B1", "2", True),
+        ("AP-C1", "HQ-01", True),
+        ("AP-D1", "hq-01", True),
+        ("AP-E1", "01", True),
+        ("AP-U1", "1", False),
+        ("AP-U2", "2", False),
+        ("AP-N1", "", True),
+    )
+
+    def old(self, i):
+        return f"0010.2030.50{i}0"
+
+    def new(self, i):
+        return f"0010.2030.60{i}0"
+
+    def build(self, specs=None, headers=None):
+        specs = self.SPECS if specs is None else specs
+        headers = headers or self.HEAD
+        self.specs = specs
+        self.wlc.cfg, self.wlc.aps = {}, {}
+        rows = []
+        for i, (name, batch, mapped) in enumerate(specs):
+            row = dict.fromkeys(headers, "")
+            row.update(
+                AP_Name=name,
+                Model="C9117AXI-B",
+                Ethernet_MAC=self.old(i),
+                New_Ethernet_MAC=self.new(i) if mapped else "",
+                Serial=f"FCW1{i:03d}AAAA",
+                Site_Tag=PROD[0],
+                Policy_Tag=PROD[1],
+                RF_Tag=PROD[2],
+                Mode="Local",
+                IP=f"192.0.2.{10 + i}",
+                IP_Method="Static",
+                Mask="255.255.255.0",
+                Gateway="192.0.2.1",
+                Tag_Source="Static",
+                Review="Static IP - plan address handoff",
+            )
+            if "Batch" in headers:
+                row["Batch"] = batch
+            rows.append(row)
+            self.wlc.cfg[self.old(i)] = dict(zip(ap_lifecycle.KEYS, PROD))
+            self.wlc.aps[self.old(i)] = {
+                "name": name,
+                "model": "C9117AXI-B",
+                "radio": f"0010.2030.51{i}0",
+                "serial": f"FCW1{i:03d}AAAA",
+                "ip": f"192.0.2.{10 + i}",
+                "method": "Static",
+                "mask": "255.255.255.0",
+                "gw": "192.0.2.1",
+            }
+        with self.csv.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=headers)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def names(self, batch, only=None):
+        _, _, chosen = ap_lifecycle.read_csv(self.csv, only or [], batch)
+        return [r["AP_Name"] for r in chosen]
+
+    def changed_macs(self):
+        text = " ".join(str(c) for c in self.wlc.changes)
+        return {i for i in range(len(self.specs)) if self.new(i) in text}
+
+    def join(self, i):
+        self.wlc.aps[self.new(i)] = {
+            "name": "AP-LAB",
+            "model": "CW9166I-B",
+            "radio": f"0010.2030.62{i}0",
+            "serial": f"FCW2{i:03d}BBBB",
+            "ip": "198.51.100.20",
+            "method": "DHCP",
+            "mask": "255.255.255.0",
+            "gw": "198.51.100.1",
+        }
+
+
+class BatchFilter(BatchHelpers):
+    """--batch LABEL selects rows by the Batch cell. Fake controller only."""
+
+    def test_no_batch_selects_every_mapped_row(self):
+        self.build()
+        self.assertEqual(
+            self.names(None),
+            ["AP-A1", "AP-A2", "AP-B1", "AP-C1", "AP-D1", "AP-E1", "AP-N1"],
+        )
+        self.assertEqual(self.names([]), self.names(None))
+
+    def test_one_label_selects_only_mapped_rows_of_that_batch(self):
+        self.build()
+        self.assertEqual(self.names(["1"]), ["AP-A1", "AP-A2"])
+
+    def test_several_labels(self):
+        self.build()
+        self.assertEqual(self.names(["2", "1"]), ["AP-A1", "AP-A2", "AP-B1"])
+
+    def test_match_is_exact_case_sensitive_and_not_numeric(self):
+        self.build()
+        self.assertEqual(self.names(["HQ-01"]), ["AP-C1"])
+        self.assertEqual(self.names(["hq-01"]), ["AP-D1"])
+        self.assertEqual(self.names(["01"]), ["AP-E1"])
+        self.assertEqual(self.names(["1"]), ["AP-A1", "AP-A2"])
+        with self.assertRaises(ValueError):
+            self.names(["HQ"])
+
+    def test_labels_and_cells_are_stripped(self):
+        self.build()
+        self.assertEqual(self.names(["  2 "]), ["AP-B1"])
+
+    def test_only_intersects_with_batch(self):
+        self.build()
+        self.assertEqual(self.names(["1"], ["AP-A2"]), ["AP-A2"])
+        with self.assertRaisesRegex(ValueError, "--only"):
+            self.names(["1"], ["AP-B1"])
+        with self.assertRaises(ValueError):
+            self.names(["1"], ["AP-A1", "AP-B1"])
+
+    def test_stop_conditions(self):
+        self.build()
+        for label, batch, text in (
+            ("empty", [""], "empty"),
+            ("blank", ["   "], "empty"),
+            ("empty beside good", ["1", ""], "empty"),
+            ("unknown", ["9"], "'9'"),
+            ("unknown beside good", ["1", "9"], "'9'"),
+            ("only unmapped rows", ["3"], "'3'"),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(ValueError, text):
+                self.names(batch)
+        self.build(specs=(("AP-A1", "1", True), ("AP-U1", "7", False)))
+        with self.assertRaisesRegex(ValueError, "'7'"):
+            self.names(["7"])
+
+    def test_missing_batch_column_stops(self):
+        self.build(headers=HEADERS)
+        self.assertEqual(len(self.names(None)), 7)
+        with self.assertRaisesRegex(ValueError, "Batch column"):
+            self.names(["1"])
+
+    def test_missing_column_and_stops_make_no_controller_calls(self):
+        self.build()
+        for batch in ([""], ["9"], ["1", "9"]):
+            with self.subTest(batch):
+                with self.assertRaises(ValueError):
+                    self.run_mode("stage", batch=batch)
+                self.assertEqual(self.wlc.reads, [])
+                self.assertEqual(self.wlc.changes, [])
+
+    def test_only_outside_batch_makes_no_controller_calls(self):
+        self.build()
+        with self.assertRaises(ValueError):
+            self.run_mode("stage", batch=["1"], only=["AP-B1"])
+        self.assertEqual(self.wlc.reads, [])
+
+    def test_other_rows_csv_errors_still_stop_a_batch_run(self):
+        self.build()
+        for column, value in (("Ethernet_MAC", "nonsense"), ("IP", "")):
+            with self.subTest(column):
+                self.build()
+                with self.csv.open(encoding="utf-8-sig", newline="") as f:
+                    rows = list(csv.DictReader(f))
+                if column == "IP":
+                    rows[2]["IP"] = rows[0]["IP"]  # repeated static IP, outside batch 1
+                else:
+                    rows[2][column] = value
+                with self.csv.open("w", newline="", encoding="utf-8-sig") as f:
+                    writer = csv.DictWriter(f, fieldnames=self.HEAD)
+                    writer.writeheader()
+                    writer.writerows(rows)
+                with self.assertRaises(ValueError):
+                    self.names(["1"])
+
+    def test_unmapped_rows_warned_in_preview_apply_and_log(self):
+        self.build()
+        out = self.run_mode("stage", batch=["1"])
+        self.assertIn("AP-U1", out)
+        self.assertNotIn("AP-U2", out)
+        self.assertIn("Batch filter: 1", out)
+        self.assertIn("not processed", out)
+        self.assertNotIn("0010.2030.60", out.split("[1/")[0])
+        log_file = next((self.dir / "ap_logs").glob("*_stage.log"))
+        log_text = log_file.read_text(encoding="utf-8")
+        self.assertIn("AP-U1", log_text)
+        self.assertEqual(self.wlc.changes, [])
+
+    def test_unmapped_warning_comes_before_the_confirmation_prompt(self):
+        self.build()
+        args = Namespace(
+            csv=self.csv, mode="stage", host="host.example", apply=True,
+            only=[], image=None, batch=["1"],
+        )  # fmt: skip
+        seen = []
+
+        def ask(prompt):
+            seen.append(out.getvalue())
+            return "STAGE 2"
+
+        with (
+            mock.patch("builtins.input", side_effect=ask),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            ap_lifecycle.run(args, self.wlc)
+        self.assertIn("AP-U1", seen[0])
+
+    def test_no_warning_without_unmapped_rows_in_batch(self):
+        self.build()
+        out = self.run_mode("stage", batch=["2", "HQ-01"])
+        self.assertIn("AP-U2", out)
+        out = self.run_mode("stage", batch=["HQ-01"])
+        self.assertNotIn("not processed", out)
+
+    def test_no_batch_run_prints_no_filter_and_no_warning(self):
+        self.build()
+        out = self.run_mode("stage")
+        self.assertNotIn("Batch filter", out)
+        self.assertNotIn("not processed", out)
+        self.assertEqual(out.count("] AP-"), 7)
+
+    def test_apply_changes_only_batch_aps(self):
+        self.build()
+        self.run_mode("stage", apply=True, answer="STAGE 2", batch=["1"])
+        self.assertEqual(self.changed_macs(), {0, 1})
+        self.assertEqual(self.prompted, 1)
+
+    def test_apply_with_only_and_batch(self):
+        self.build()
+        self.run_mode(
+            "stage", apply=True, answer="STAGE 1", batch=["1"], only=["AP-A2"]
+        )
+        self.assertEqual(self.changed_macs(), {1})
+
+    def test_verify_apply_rewrites_whole_csv_but_only_touches_batch_row(self):
+        self.build()
+        self.run_mode("stage", apply=True, answer="STAGE 1", batch=["2"])
+        self.join(2)
+        before = self.csv.read_text(encoding="utf-8-sig")
+        self.run_mode("verify", apply=True, answer="VERIFY 1", image=IMAGE, batch=["2"])
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            header, rows = reader.fieldnames, list(reader)
+        self.assertEqual(header, list(self.HEAD))
+        self.assertEqual(len(rows), len(self.SPECS))
+        self.assertEqual(rows[2]["New_Serial"], "FCW2002BBBB")
+        self.assertEqual([r["Batch"] for r in rows], [s[1] for s in self.SPECS])
+        self.assertEqual([r["AP_Name"] for r in rows], [s[0] for s in self.SPECS])
+        for i, r in enumerate(rows):
+            if i != 2:
+                self.assertEqual(r["New_Serial"], "")
+        self.assertNotEqual(before, self.csv.read_text(encoding="utf-8-sig"))
+
+
+class BatchMain(BatchHelpers):
+    """main() end to end with a fake netmiko module."""
+
+    def call_main(self, *argv):
+        wlc, calls = self.wlc, []
+
+        class Session:
+            def __enter__(self):
+                return wlc
+
+            def __exit__(self, *exc):
+                return False
+
+        def connect(**kwargs):
+            calls.append(kwargs)
+            return Session()
+
+        fake = mock.Mock(ConnectHandler=connect)
+        with (
+            mock.patch.dict(sys.modules, {"netmiko": fake}),
+            mock.patch.object(sys, "argv", ["ap_lifecycle.py", *argv]),
+            mock.patch("builtins.input", return_value="x"),
+            mock.patch("getpass.getpass", return_value="pw"),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            try:
+                ap_lifecycle.main()
+            finally:
+                self.output = out.getvalue()
+                self.calls = calls
+
+    def test_batch_flag_is_wired_and_repeatable(self):
+        self.build()
+        self.call_main(
+            "--stage", "--csv", str(self.csv), "--host", "host.example",
+            "--username", "user", "--batch", "2", "--batch", "HQ-01",
+        )  # fmt: skip
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("Batch filter: 2, HQ-01", self.output)
+        self.assertIn("AP-B1", self.output)
+        self.assertIn("AP-C1", self.output)
+        self.assertNotIn("AP-A1 ->", self.output)
+        self.assertEqual(self.wlc.changes, [])
+
+    def test_unknown_label_stops_before_connect(self):
+        self.build()
+        with self.assertRaisesRegex(ValueError, "'9'"):
+            self.call_main(
+                "--stage", "--csv", str(self.csv), "--host", "host.example",
+                "--username", "user", "--batch", "9",
+            )  # fmt: skip
+        self.assertEqual(self.calls, [])
+
+    def test_missing_batch_column_stops_before_connect(self):
+        self.build(headers=HEADERS)
+        with self.assertRaisesRegex(ValueError, "Batch column"):
+            self.call_main("--stage", "--csv", str(self.csv), "--batch", "1")
+        self.assertEqual(self.calls, [])
 
 
 class NothingSent(LifecycleBase):
