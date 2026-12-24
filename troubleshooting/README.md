@@ -58,8 +58,8 @@ If you give neither `--mac` nor `--ip`, it asks for one. `--help` works without 
 | `--capture` | Also write redacted raw command output to `raw/` (section 6). |
 | `--show-usernames` | Show client usernames instead of `<user>` in the on-screen summary and the report files. It never unmasks the capture files. |
 | `--accept-crash-risk` | Run the client detail command even on 17.12.x below 17.12.5, or when the version cannot be read (see section 7). |
-| `--band {24,5,6}` | Tell the script which band the client is on (GHz), when it cannot be told from the Protocol and Channel text (section 4). |
-| `--redact TEXT` | Extra word to remove from the capture files. Repeatable. Removed wherever it appears, in any case. |
+| `--band {24,5,6}` | Tell the script which band the client is on (GHz), when it cannot be told from the Protocol and Channel text (section 4). If the Protocol text clearly names a different band, the script warns, skips the RF check and gives no all-clear. |
+| `--redact TEXT` | Extra word to remove from the capture files. Repeatable. Removed wherever it appears, in any case, in one pass (each word gets its own `REDACTED-n`; one never rewrites another's placeholder). |
 | `--output DIR` | Where reports go. Default `ts_reports`. |
 
 Exit codes: `0` everything checked and nothing wrong; `1` the run failed or was stopped (for example the crash gate, an IP that does not resolve, an SSH failure, or Ctrl-C); `2` usage error; `3` findings, or a key metric could not be read.
@@ -86,8 +86,10 @@ In repeat mode it also reports AP or BSSID changes (roams), a client that disapp
 
 The band comes from the Protocol and Channel text. If it cannot be told with certainty (for example 802.11ax on channel 36 could be 5 or 6 GHz), there are two ways out:
 
-- `--band 5` (or `24`, `6`) sets it by hand.
-- If the detail output has an `AP slot` value, the script asks `show ap auto-rf` for each band and accepts a band only if its block has a `Slot ID` equal to that slot **and** lists the client's serving channel, and exactly one band matches. Otherwise the band stays `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess. **The `AP slot` label comes from Cisco's documentation of other client commands and is unverified in the 17.12 client detail output.**
+- `--band 5` (or `24`, `6`) sets it by hand. If the Protocol text clearly names another band, the conflict is printed as a warning, the RF check is skipped and the RF metrics are UNKNOWN, so there is no all-clear from the wrong radio.
+- If the detail output has an `AP slot` value, the script asks `show ap auto-rf` for each band and accepts a band only if its block has a `Slot ID` equal to that slot **and** lists the client's serving channel, and exactly one band matches. Otherwise the band stays `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess.
+
+The RF block used is always the client's radio when that can be checked. If the client's `AP slot` and the block's `Slot ID` are both known and differ, the block is not used and the RF metrics are UNKNOWN. If the client's slot is unknown, a single block is used (the command already names the band) and several blocks are refused. If the block has no readable `Slot ID`, it is used on the normal path but refused by the slot fallback. **The `AP slot` label comes from Cisco's documentation of other client commands and is unverified in the 17.12 client detail output.**
 
 A run that stops early (Ctrl-C, or an SSH failure) keeps the samples already taken, and the summary says `RESULT: INCOMPLETE` with the samples done out of the samples requested. It never says "no problems found". A command that raises (for example the connection drops) ends sampling and the run exits 1; a command the controller rejects only makes its metrics UNKNOWN. A client is reported as gone only when the client summary command worked and its output looks like a client summary.
 
@@ -125,7 +127,7 @@ To change a threshold, edit its row in `THRESHOLD_TABLE` and keep its tag honest
 1. Run with `--capture` against the affected client. It writes `raw/NN_<name>.txt`, one file per command.
 2. The files are redacted, with names matched in any case and with a trailing `:` or domain suffix (`name.domain`): usernames, MAC addresses (dotted, colon, dash and bare), IPv4 and IPv6 addresses, SSID, WLAN and policy/flex/tag/profile names, AP names, controller host names and serial numbers. The same real value always gets the same placeholder, so relationships survive (for example the client MAC in the summary and the detail match). Times such as `10:22:33` and versions such as `17.12.05` are left alone.
 3. **Redaction is best-effort.** Values are learned from the output itself. If the run could not identify some of them (for example the detail command failed, so the SSID was never seen), the script says so on screen. Read every file in `raw/` before you share it.
-   Names are learned from labelled lines of the structured commands (detail, summary rows, auto-rf, version), from the AP name in the auto-rf command, and from fixed-shape log lines (`WLAN <name>,` and `AP <mac>, <name>`). They are not learned from free log text. Add anything else site-specific with `--redact TEXT` (repeatable); those words are removed wherever they occur.
+   Names are learned from labelled lines of the structured commands (detail, summary rows, auto-rf, version), from the AP name in the auto-rf command, and from fixed-shape log lines (`WLAN <name>,` and `AP <mac>, <name>`). They are not learned from free log text. **Names in layouts the script does not recognise are not found and stay in `raw/`** (for example `Previous AP: <name>` in mobility text). The script does not guess at controller formats it has not seen; it says so on screen. Add anything else site-specific with `--redact TEXT` (repeatable); those words are removed wherever they occur.
 4. `--show-usernames` never affects the capture files.
 5. Share the `raw/` folder, plus which controller version and what looked wrong.
 
@@ -137,11 +139,14 @@ Cisco's 17.12 release notes list bug CSCwj85091, "Controller unexpectedly reload
 
 - The parsers are untested against a real 17.12 controller. The detail field labels come from Cisco's 17.18 guide.
 - No username lookup.
-- Username masking applies to device-sourced text and matches the reported username case-insensitively, including the bare part of `DOMAIN\user` and `user@domain`, plus any `Username:` text in the log. A username the controller never reported may be missed.
+- Username masking uses one definition for every output (screen, `findings.txt`, `samples.csv`, `events.txt`, `raw/`): the usernames the controller reports on `Username` lines of the structured commands, plus the SSH login, each with the bare part of `DOMAIN\user` and `user@domain`. They are matched case-insensitively as whole words, and the value after any `user:` or `username=` text is masked too.
+- What is masked: free device text (log lines, mobility text, AP and SSID names, an AP name echoed in a command, and in `raw/` everything except the values below). The username field itself is replaced whole.
+- What is never altered: structured or enumerated values (client state, band, channel, protocol, rate, BSSID, IP, MAC, numbers) and the script's own wording. In `raw/` this means the values of the labelled lines the script parses (state, protocol, channel, rate, counters, RSSI, SNR, slot, radio type, utilisation) and the columns after the AP name in client summary rows. MAC and IP redaction still applies to them.
+- Known trade-offs: a username that is a common word (for example `Run`) or very short is also masked wherever it appears in free text, so a log line such as `state Run` reads `state <user>`. That over-masks free text but never leaks the name and never changes a structured value. A username that appears only inside a structured value is not masked there. A username the controller never reported, in a layout other than `user:`/`username=`, may be missed; use `--redact` for the capture files.
 - The client device must be connected for live metrics.
 - Mobility history and mobility statistics are shown raw, not judged.
 - Reports describe a person's device and location. Keep them private. `ts_reports/` is in `.gitignore`.
-- Usernames are masked as `<user>` in the report files and on screen unless `--show-usernames`. Masking covers the username the controller reports for the client and `Username:` text in log lines.
+- Usernames are masked as `<user>` in the report files and on screen unless `--show-usernames`, and as `USER-n` (or `<user>`) in `raw/` always.
 
 ## 9. Tests
 

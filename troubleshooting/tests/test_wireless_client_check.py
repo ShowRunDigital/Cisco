@@ -1457,7 +1457,8 @@ class CaptureRound2(Base):
             self.assertNotIn(seed.lower(), blob.lower(), seed)
         log = next(raw.glob("*wireless_log.txt")).read_text(encoding="utf-8")
         self.assertIn("Policy Profile : roam", log)  # free text is not learned from
-        self.assertIn("User : roam", log)
+        # the value after `User :` is masked as in every other output (round 3)
+        self.assertIn("User : <user>", log)
         self.assertIn("Client roam.", log)
 
     def test_ap_name_learned_from_summary_row_alone(self):
@@ -1495,6 +1496,200 @@ class CaptureRound2(Base):
     def test_no_leftover_warning_on_a_clean_capture(self):
         self.run_main(extra=("--capture",))
         self.assertNotIn("still appear", self.stdout)
+
+
+# ------------------------------------------------------------------ round 3
+
+
+class UserIdentity(unittest.TestCase):
+    def test_one_definition_of_the_user_strings(self):
+        ids = {x.lower() for x in wcc.user_identities(["CORP\\Bob@corp.example"])}
+        self.assertEqual(
+            ids, {"corp\\bob@corp.example", "bob@corp.example", "corp\\bob", "bob"}
+        )
+        self.assertEqual(wcc.user_identities(["N/A", "", None, " none "]), set())
+
+    def test_mask_text_bare_forms_and_boundaries(self):
+        ids = wcc.user_identities(["alice@corp.example"])
+        out = wcc.mask_text(
+            "id:alice ok, ALICE-laptop, malice, alice.corp.example", ids
+        )
+        self.assertNotIn("alice", out.replace("malice", "").lower())
+        self.assertIn("malice", out)  # a longer word is not a match
+
+
+class MaskingRound3(Base):
+    def files(self):
+        return self.all_text(self.run_dir())
+
+    def assert_nowhere(self, needle):
+        self.assertNotIn(needle, self.stdout.lower())
+        self.assertNotIn(needle, self.stderr.lower())
+        for path, text in self.files().items():
+            self.assertNotIn(needle, text.lower(), path.name)
+
+    def test_capture_masks_bare_part_of_domain_user(self):
+        for user in ("DOMAIN\\alice", "alice@corp.example"):
+            self.out = self.out.parent / f"o_{len(user)}"
+            responses = controller(
+                detail=detail_text(user=user),
+                log=log_text(extra=("2026/12/24 10:23:10 auth alice ok",)),
+            )
+            self.run_main(responses, extra=("--capture",))
+            log = next((self.run_dir() / "raw").glob("*wireless_log.txt"))
+            self.assertNotIn("alice", log.read_text(encoding="utf-8").lower(), user)
+            self.assert_nowhere("alice")
+
+    def test_user_at_domain_bare_part_is_masked_on_screen_and_in_files(self):
+        responses = controller(
+            detail=detail_text(user="alice@corp.example"),
+            log=log_text(extra=("2026/12/24 10:23:10 auth alice ok",)),
+        )
+        self.run_main(responses)
+        self.assert_nowhere("alice")
+        events = (self.run_dir() / "events.txt").read_text(encoding="utf-8-sig")
+        self.assertIn("auth <user> ok", events)
+
+    def test_common_word_username_never_alters_structured_values(self):
+        for user in ("Run", "run@corp.example", "CORP\\Run"):
+            self.out = self.out.parent / f"o_{len(user)}"
+            responses = controller(
+                detail=detail_text(user=user, state="Run"),
+                log=log_text(extra=("2026/12/24 10:23:10 auth Run ok",)),
+            )
+            self.assertEqual(self.run_main(responses, extra=("--capture",)), 0, user)
+            folder = self.run_dir()
+            for text in (
+                self.stdout,
+                (folder / "findings.txt").read_text(encoding="utf-8"),
+            ):
+                self.assertIn("state Run ", text, user)
+                self.assertIn("RESULT: NO PROBLEMS", text)
+                self.assertNotIn("state <user>", text)
+            rows = (folder / "samples.csv").read_text(encoding="utf-8-sig").splitlines()
+            header, row = rows[0].split(","), rows[1].split(",")
+            self.assertEqual(row[header.index("state")], "Run", user)
+            self.assertEqual(row[header.index("protocol")], "802.11ac")
+            self.assertEqual(row[header.index("username")], "<user>")
+            # free text is masked: over-masking beats a leak
+            events = (folder / "events.txt").read_text(encoding="utf-8-sig")
+            self.assertIn("auth <user> ok", events)
+            raw = folder / "raw"
+            detail = next(raw.glob("*client_detail_s1.txt")).read_text(encoding="utf-8")
+            self.assertIn("Policy Manager State : Run", detail)
+            self.assertNotRegex(detail, r"Client Username : \S*[Rr]un")
+            summary = next(raw.glob("*client_summary_s1.txt")).read_text(
+                encoding="utf-8"
+            )
+            self.assertRegex(summary, r"WLAN 7\s+Run")
+            log = next(raw.glob("*wireless_log.txt")).read_text(encoding="utf-8")
+            self.assertNotIn("auth Run ok", log)
+
+    def test_mobility_text_is_masked_on_screen(self):
+        responses = controller(
+            detail=detail_text(user="CORP\\alice"),
+            mobility_history="Roam event for alice from 1111.2222.3330\n",
+        )
+        self.run_main(responses)
+        self.assertIn("Roam event for <user>", self.stdout)
+        self.assert_nowhere("alice")
+
+    def test_roam_note_masks_ap_names(self):
+        first = detail_text(user="alice@corp.example")
+        second = detail_text(
+            user="alice@corp.example", ap="alice-ap", bssid="4444.5555.6666"
+        )
+        summaries = [summary_text(), summary_text(ap="alice-ap")]
+        self.run_main(
+            controller(detail=[first, second], summary=summaries),
+            extra=("--repeat", "2", "--capture"),
+        )
+        self.assertIn("Roam between samples 1 and 2", self.stdout)
+        self.assertIn("-> <user>-ap (4444.5555.6666)", self.stdout)
+        self.assert_nowhere("alice")
+
+    def test_every_output_path_masks_the_user(self):
+        user = "CORP\\alice@corp.example"
+        first = detail_text(user=user)
+        second = detail_text(user=user, ap="alice-ap", bssid="4444.5555.6666")
+        responses = controller(
+            detail=[first, second],
+            summary=[summary_text(), summary_text(ap="alice-ap")],
+            log=log_text(extra=("2026/12/24 10:23:10 auth CORP\\alice ok for alice",)),
+            mobility_history="Roam event for Alice\n",
+            mobility_stats="user=alice\n",
+        )
+        self.run_main(responses, extra=("--repeat", "2", "--capture"))
+        self.assert_nowhere("alice")
+
+    def test_unlearned_username_line_is_masked_in_capture(self):
+        responses = controller(
+            log=log_text(
+                extra=("2026/12/24 10:23:20 radius Username: bobby.unknown ok",)
+            )
+        )
+        self.run_main(responses, extra=("--capture",))
+        self.assert_nowhere("bobby")
+
+
+class RfSlot(Base):
+    def test_single_block_with_another_slot_is_unknown(self):
+        out = wcc.parse_rf(rf_text(slot=0), 36, slot=1)
+        self.assertIn("error", out)
+        self.assertNotIn("util", out)
+        responses = controller(detail=detail_text(slot=1), rf=rf_text(slot=0))
+        self.assertEqual(self.run_main(responses), 3)
+        self.assertNotIn("NO PROBLEMS", self.stdout)
+        self.assertIn("Slot ID 1", self.stdout)
+
+    def test_matching_or_unknown_slot_is_read(self):
+        self.assertEqual(wcc.parse_rf(rf_text(slot=1), 36, slot=1)["util"], 20)
+        # client slot unknown: the one block of the requested band is used
+        self.assertEqual(wcc.parse_rf(rf_text(slot=0), 36)["util"], 20)
+        no_ids = rf_text().replace("  Slot ID              : 1\n", "")
+        # block slot unknown: used on the normal path, refused by the fallback
+        self.assertEqual(wcc.parse_rf(no_ids, 36, slot=1)["util"], 20)
+        self.assertIn("error", wcc.parse_rf(no_ids, 36, slot=1, require_slot=True))
+
+
+class BandConflict(Base):
+    def test_band_flag_against_clear_protocol_band_is_reported(self):
+        responses = controller(detail=detail_text(protocol="802.11ac", channel="36"))
+        code = self.run_main(responses, extra=("--band", "24"))
+        self.assertEqual(code, 3)
+        self.assertIn("--band", self.stdout)
+        self.assertIn("conflicts", self.stdout)
+        self.assertNotIn("NO PROBLEMS", self.stdout)
+        self.assertFalse([c for c in self.fake.sent if "auto-rf dot11 24ghz" in c])
+
+    def test_band_flag_that_agrees_is_fine(self):
+        responses = controller(detail=detail_text(protocol="802.11ac", channel="36"))
+        self.assertEqual(self.run_main(responses, extra=("--band", "5")), 0)
+        self.assertNotIn("conflicts", self.stdout)
+
+
+class RedactRound3(Base):
+    def test_redact_words_are_one_pass(self):
+        red = wcc.Redactor(["siteword", "act"])
+        out = red.apply("x siteword y act z")
+        self.assertEqual(out, "x REDACTED-1 y REDACTED-2 z")
+        red = wcc.Redactor(["act", "redacted-1"])
+        self.assertEqual(red.apply("act redacted-1"), "REDACTED-1 REDACTED-2")
+
+    def test_unrecognised_ap_layout_is_stated_and_redact_removes_it(self):
+        responses = controller(mobility_history="Previous AP: OTHER-AP-77\n")
+        self.run_main(responses, extra=("--capture",))
+        self.assertIn("--redact", self.stdout)
+        self.assertIn("not recognise", self.stdout)
+        self.out = self.out.parent / "o_redact"
+        self.run_main(responses, extra=("--capture", "--redact", "OTHER-AP-77"))
+        blob = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in (self.run_dir() / "raw").glob("*.txt")
+        )
+        self.assertNotIn("other-ap-77", blob.lower())
+        readme = (HERE.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("not recognise", readme)
 
 
 if __name__ == "__main__":

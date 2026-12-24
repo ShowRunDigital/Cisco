@@ -155,6 +155,7 @@ MAC_INPUT = re.compile(
 )
 AP_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
 BAND_WORD = {"2.4": "24ghz", "5": "5ghz", "6": "6ghz", "24": "24ghz"}
+BAND_NAME = {"24ghz": "2.4 GHz", "5ghz": "5 GHz", "6ghz": "6 GHz"}
 
 
 def norm_mac(value):
@@ -274,13 +275,24 @@ class Result:
 
 
 class Session:
-    def __init__(self, ssh):
+    def __init__(self, ssh, mask=None):
         self.ssh = ssh
+        self.mask = mask  # masks device-sourced names (AP) in the echoed command
         self.log = []  # (label, command, Result)
+
+    def shown(self, command):
+        """The command as echoed: AP names from the controller are free text."""
+        safe = set(getattr(command, "safe", ()))
+        if self.mask is None or not safe:
+            return command
+        return " ".join(
+            self.mask(w) if w in safe and norm_mac(w) is None else w
+            for w in command.split(" ")
+        )
 
     def run(self, command, label, timeout=120):
         check_command(command)
-        print("  " + command, flush=True)
+        print("  " + self.shown(command), flush=True)
         try:
             output = self.ssh.send_command(command, read_timeout=timeout)
         except Exception as error:  # noqa: BLE001 - a failed command must not end the run
@@ -471,15 +483,25 @@ def parse_rate(text):
 def parse_rf(text, channel, slot=None, require_slot=False):
     """Utilisation, attached clients, and noise/interference on `channel`.
 
-    With several radio slots in the output, `slot` picks the block whose
-    Slot ID matches; without it the slot cannot be told and nothing is read.
+    `slot` is the client's AP slot. A block whose Slot ID is known and differs
+    from it is never used. With `slot` unknown, a single block is used (the
+    command already names the band) and several blocks are refused. A block
+    with no readable Slot ID is used only when `require_slot` is False.
     """
     out = {}
     parts = re.split(r"(?m)^\s*Slot ID\s*:\s*", text)
-    blocks = parts[1:] if len(parts) > 1 else parts
+    has_ids = len(parts) > 1
+    blocks = parts[1:] if has_ids else parts
     out["slots"] = len(blocks)
-    if slot is not None and len(parts) > 1 and (require_slot or len(blocks) > 1):
-        blocks = [b for b in blocks if first_int(b.split("\n", 1)[0]) == slot]
+    if slot is not None:
+
+        def usable(block):
+            block_slot = first_int(block.split("\n", 1)[0]) if has_ids else None
+            if block_slot is None:
+                return not require_slot
+            return block_slot == slot
+
+        blocks = [b for b in blocks if usable(b)]
     if len(blocks) != 1:
         out["error"] = (
             "more than one radio slot in the output; cannot tell which one serves the client"
@@ -562,9 +584,23 @@ class Report:
     login: str = ""
     show_users: bool = False
 
+    def identities(self):
+        """The strings that identify a user. The one set every output masks."""
+        return user_identities(self.users | {self.login})
+
     def m(self, value):
-        """Mask usernames in device-sourced text (never in the script's own words)."""
-        return mask_text(str(value), self.users | {self.login}, self.show_users)
+        """Mask free device text (log, mobility, AP and SSID names).
+
+        Never used on structured values (state, band, channel, protocol, rate,
+        BSSID, IP, numbers) or on the script's own wording.
+        """
+        if self.show_users:
+            return str(value)
+        return mask_text(str(value), self.identities())
+
+    def user(self, value):
+        """The username field itself: replaced whole unless --show-usernames."""
+        return value if self.show_users else "<user>"
 
 
 def new_sample(index):
@@ -633,10 +669,21 @@ def take_sample(sess, report, index):
     s["ap"] = data.get("ap") or (row or {}).get("ap")
     if data.get("username"):
         report.users.add(data["username"])
-    s["band"] = report.band or detect_band(data.get("protocol"), data.get("channel"))
+    detected = detect_band(data.get("protocol"), data.get("channel"))
+    conflict = bool(report.band and detected and report.band != detected)
+    s["band"] = None if conflict else report.band or detected
     s["channel"] = first_int(data.get("channel"))
     parsed = None
-    if not data:
+    if conflict:
+        note = (
+            f"WARNING: --band {BAND_NAME[report.band]} conflicts with the band in the "
+            f"client's Protocol text ({BAND_NAME[detected]}). The RF check was skipped. "
+            "Rerun without --band, or with the right one."
+        )
+        if note not in report.notes:
+            report.notes.append(note)
+        s["why"]["rf"] = "--band conflicts with the Protocol band; RF check skipped"
+    elif not data:
         s["why"]["rf"] = "detail unreadable, so band and AP are unknown"
     elif not s["ap"]:
         s["why"]["rf"] = "AP name not found"
@@ -675,7 +722,7 @@ def take_sample(sess, report, index):
 
 def run_check(ssh, args, report):
     """Collect everything. Raises CheckStop when the run must not continue."""
-    sess = report.session = Session(ssh)
+    sess = report.session = Session(ssh, report.m)
     try:
         report.prompt = ssh.find_prompt()
     except Exception:  # noqa: BLE001 - the prompt only helps redaction; any failure is fine
@@ -724,8 +771,11 @@ def run_check(ssh, args, report):
             ("stats mobility", cmd_mobility_stats(report.mac)),
         ):
             result = sess.run(command, key.replace(" ", "_"))
+            # (device text, script's own message): only the device text is masked
             report.mobility[key] = (
-                result.output if result.ok else f"(not available: {result.error})"
+                (result.output, "")
+                if result.ok
+                else ("", f"(not available: {result.error})")
             )
     result = sess.run(cmd_log(report.mac, args.log_hours), "wireless_log", timeout=600)
     if result.ok:
@@ -848,11 +898,10 @@ def analyse(report):
                 (prev["ap"] and cur["ap"] and prev["ap"] != cur["ap"])
                 or (prev["bssid"] and cur["bssid"] and prev["bssid"] != cur["bssid"])
             ):
+                m = report.m  # AP names are free text; BSSIDs are structured
                 an.notes.append(
                     f"Roam between samples {prev['index']} and {cur['index']}: "
-                    + report.m(
-                        f"{prev['ap']} ({prev['bssid']}) -> {cur['ap']} ({cur['bssid']})."
-                    )
+                    f"{m(prev['ap'])} ({prev['bssid']}) -> {m(cur['ap'])} ({cur['bssid']})."
                 )
     if present:
         states = values("state")
@@ -862,7 +911,7 @@ def analyse(report):
             if bad:
                 finding(
                     "Client not in Run",
-                    f"state {report.m(bad[-1])}",
+                    f"state {bad[-1]}",  # structured value: never masked
                     "state",
                     threshold_text="must be Run",
                 )
@@ -979,6 +1028,7 @@ def analyse(report):
 # --------------------------------------------------------------------------
 
 USER_LINE = re.compile(r"(?i)(\buser(?:name)?\s*[:=]\s*)(\S+)")
+LEARN_USER = re.compile(r"(?i)\buser(?:name)?\s*[:=]\s*(\S+)")
 
 
 def edge_pattern(value):
@@ -987,36 +1037,79 @@ def edge_pattern(value):
     )
 
 
-def user_variants(user):
-    """The username as given, plus the bare part of DOMAIN\\user and user@domain."""
-    variants = {user}
-    if "\\" in user:
-        variants.add(user.rsplit("\\", 1)[1])
-    if "@" in user:
-        variants.add(user.split("@", 1)[0])
-    return {v for v in variants if v}
+# What is masked where (one rule for every output):
+# - Structured or enumerated values are never altered: state, band, channel,
+#   protocol, rate, BSSID, IP, MAC, numbers, and the script's own wording.
+# - Free device text is masked: log lines, mobility text, AP and SSID names,
+#   AP names echoed in commands, and in raw/ everything except the values of
+#   STRUCTURED_LABELS lines and the columns after the AP name in summary rows.
+# - The username field itself is replaced whole.
+# Inside free text, every string from user_identities() is masked, plus the
+# value after any `user:` / `username=` text (USER_LINE).
+STRUCTURED_FIELDS = ("mac", "ip", "ap_slot", "client_state", "bssid", "protocol",
+                     "channel", "rate", "pm_state", "rssi", "snr", "retries", "sent",
+                     "drops", "decrypt", "mic")  # fmt: skip
+STRUCTURED_LABELS = {lab for f in STRUCTURED_FIELDS for lab in DETAIL_LABELS[f]} | {
+    "client ipv6 address", "slot id", "radio type", "channel utilization",
+    "attached clients",
+}  # fmt: skip
+SUMMARY_ROW = re.compile(r"^\s*(?:" + MAC_ANY.pattern + r")\s+\S+\s+(?=\S)")
+IDENT_BEFORE = r"(?<![A-Za-z0-9_])"
+IDENT_AFTER = r"(?![A-Za-z0-9_])(?:\.[A-Za-z0-9][A-Za-z0-9-]*)*"
 
 
-def mask_text(text, users, show):
-    """Replace usernames with <user>, case-insensitively. For device text only."""
-    if show:
-        return text
-    names = set()
-    for user in filter(None, users):
-        names |= user_variants(user)
-    if names:
-        alternatives = "|".join(
-            re.escape(n) for n in sorted(names, key=len, reverse=True)
-        )
+def user_identities(values):
+    """The one definition of the strings that identify a user.
+
+    Each username as reported, plus the bare part of DOMAIN\\user and
+    user@domain (applied until nothing changes, so CORP\\bob@x also gives
+    bob). Values meaning "no username" (N/A, none) are ignored. Every output
+    matches these case-insensitively as whole words (see identity_regex).
+    """
+    found = set()
+    todo = [str(v).strip() for v in values if v is not None]
+    while todo:
+        value = todo.pop().strip()
+        if not value or value.lower() in NO_VALUE or value in found:
+            continue
+        found.add(value)
+        if "\\" in value:
+            todo.append(value.rsplit("\\", 1)[1])
+        if "@" in value:
+            todo.append(value.split("@", 1)[0])
+    return found
+
+
+def alternation(values):
+    return "|".join(re.escape(v) for v in sorted(values, key=lambda v: (-len(v), v)))
+
+
+def identity_regex(identities, group=""):
+    """Whole-word, case-insensitive match of any identity, with a domain suffix."""
+    inner = alternation(identities)
+    inner = f"(?P<{group}>{inner})" if group else f"(?:{inner})"
+    return IDENT_BEFORE + inner + IDENT_AFTER
+
+
+def users_in_text(text):
+    """Usernames in structured command output (labelled lines and user= text)."""
+    found = {m.group(1) for m in LEARN_USER.finditer(text)}
+    for line in text.splitlines():
+        match = LABEL_LINE.match(line)
+        if match:
+            label = " ".join(match.group(1).lower().split())
+            if "username" in label or label == "user name":
+                found.add(match.group(2))
+    return found
+
+
+def mask_text(text, identities, placeholder="<user>"):
+    """Mask user identities in free device text. Never call it on structured values."""
+    if identities:
         text = re.sub(
-            r"(?<![A-Za-z0-9_.:-])(?:"
-            + alternatives
-            + r")(?![A-Za-z0-9_:-]|\.[A-Za-z0-9])",
-            "<user>",
-            text,
-            flags=re.IGNORECASE,
+            identity_regex(identities), placeholder, text, flags=re.IGNORECASE
         )
-    return USER_LINE.sub(lambda m: m.group(1) + "<user>", text)
+    return USER_LINE.sub(lambda m: m.group(1) + placeholder, text)
 
 
 def safe_cell(value):
@@ -1035,7 +1128,10 @@ CSV_SOURCE = dict(zip(CSV_COLUMNS[3:], ("state", "ap", "bssid", "ssid", "band", 
                                          "noise", "interference", "attached", "username", "ip")))  # fmt: skip
 
 
-def csv_rows(report, show_users):
+FREE_FIELDS = ("ap", "ssid")  # free device text in a sample; all others are structured
+
+
+def csv_rows(report):
     for s in report.samples:
         row = {
             "sample": s["index"],
@@ -1044,8 +1140,10 @@ def csv_rows(report, show_users):
         }
         for column, source in CSV_SOURCE.items():
             value = s[source]
-            if source == "username" and value and not show_users:
-                value = "<user>"
+            if source == "username" and value is not None:
+                value = report.user(value)
+            elif source in FREE_FIELDS and isinstance(value, str):
+                value = report.m(value)
             row[column] = safe_cell(value)
         yield row
 
@@ -1060,10 +1158,8 @@ def render(report, an, args):
     ver = ".".join(map(str, report.version)) if report.version else "unknown"
     seen = [x for x in report.samples if x["present"]]
     last = seen[-1] if seen else {}
-    who = "".join(
-        f" {k} {report.m(last[v])}"
-        for k, v in (("ip", "ip"), ("user", "username"))
-        if last.get(v)
+    who = (f" ip {last['ip']}" if last.get("ip") else "") + (
+        f" user {report.user(last['username'])}" if last.get("username") else ""
     )
     lines = [
         f"Wireless client check {report.started}",
@@ -1113,15 +1209,15 @@ def render(report, an, args):
     if present:
         s = present[-1]
         lines += ["", "Latest sample:"]
-        m = report.m
+        m = report.m  # AP and SSID are free text; the rest are structured values
         lines.append(
-            f"  AP {m(shown(s['ap']))}  BSSID {m(shown(s['bssid']))}  SSID {m(shown(s['ssid']))}  "
+            f"  AP {m(shown(s['ap']))}  BSSID {shown(s['bssid'])}  SSID {m(shown(s['ssid']))}  "
             f"band {s['band'] or 'unknown'}  channel {shown(s['channel'])}  "
-            f"protocol {m(shown(s['protocol']))}  rate {m(shown(s['rate']))}"
+            f"protocol {shown(s['protocol'])}  rate {shown(s['rate'])}"
         )
         lines.append(
             f"  RSSI {shown(s['rssi'], ' dBm')}  SNR {shown(s['snr'], ' dB')}  "
-            f"state {m(shown(s['state']))}  util {shown(s['util'], '%')}  "
+            f"state {shown(s['state'])}  util {shown(s['util'], '%')}  "
             f"noise {shown(s['noise'], ' dBm')}  interference {shown(s['interference'], '%')}"
         )
         if len(report.samples) > 1:
@@ -1135,9 +1231,11 @@ def render(report, an, args):
     lines.extend(f"  {t.label}: {limits.text(t.key)}" for t in THRESHOLD_TABLE)
     if report.mobility:
         lines += ["", "Mobility (raw text from the controller, first 30 lines each):"]
-        for name, text in report.mobility.items():
+        for name, (text, error) in report.mobility.items():
             lines.append(f"[{name}]")
             lines.extend("  " + report.m(x) for x in text.splitlines()[:30])
+            if error:
+                lines.append("  " + error)
     return lines
 
 
@@ -1170,7 +1268,6 @@ LEARN_STRUCTURED = (
     ("host", re.compile(r"(?m)^(\S+) uptime is")),
     ("serial", re.compile(r"(?i)processor board id\s+(\w+)")),
     ("serial", re.compile(r"(?i)system serial number\s*:?\s*(\w+)")),
-    ("user", re.compile(r"(?i)\buser(?:name)?\s*[:=]\s*(\S+)")),
     (
         "host",
         re.compile(
@@ -1204,15 +1301,41 @@ KIND_LABEL = {
 }
 
 
+PLACEHOLDER = re.compile(r"(?:REDACTED|USER|SSID|AP|HOST|SERIAL|NAME)-\d+|<user>")
+
+
+def structured_start(line):
+    """Where the structured value starts in a line of structured output, or None.
+
+    Values of STRUCTURED_LABELS lines (and auto-rf `Channel N :` lines), and
+    the columns after the AP name in a client summary row, are never altered
+    by name or user masking. MAC and IP redaction still applies to them.
+    """
+    match = LABEL_LINE.match(line)
+    if match:
+        label = " ".join(match.group(1).lower().split())
+        if label in STRUCTURED_LABELS or re.fullmatch(r"channel \d+", label):
+            return match.start(2)
+    match = SUMMARY_ROW.match(line)
+    return match.end() if match else None
+
+
 class Redactor:
-    def __init__(self, words=()):
+    def __init__(self, words=(), users=()):
         self.names = {}  # lower-case value -> (value, placeholder)
-        self.words = [w for w in words if w]  # --redact: removed wherever they occur
+        self.users = {}  # lower-case identity -> placeholder
+        self.words = {}  # --redact, lower-case -> placeholder; removed wherever they occur
+        for word in words:
+            if word and word.lower() not in self.words:
+                self.words[word.lower()] = f"REDACTED-{len(self.words) + 1}"
         self.macs = {}  # 12 hex -> index
         self.v4 = {}
         self.v6 = {}
         self.counts = {}
-        self._name_re = None
+        self.found = []  # learned values still present in free text after masking
+        self._re = None
+        for user in users:
+            self.add_user(user)
 
     def add_name(self, kind, value):
         value = (value or "").strip()
@@ -1226,7 +1349,24 @@ class Redactor:
             return
         n = self.counts[kind] = self.counts.get(kind, 0) + 1
         self.names[key] = (value, f"{KIND_LABEL[kind]}-{n}")
-        self._name_re = None
+        self._re = None
+
+    def add_user(self, value):
+        """Every identity of a username (user_identities) gets one placeholder.
+
+        No length or common-word filter: a leaked username is worse than
+        over-masked free text, and structured values are protected anyway.
+        """
+        ids = {v.lower() for v in user_identities([value])}
+        if not ids:
+            return
+        known = next((self.users[i] for i in sorted(ids) if i in self.users), None)
+        if known is None:
+            n = self.counts["user"] = self.counts.get("user", 0) + 1
+            known = f"{KIND_LABEL['user']}-{n}"
+        for i in ids:
+            self.users.setdefault(i, known)
+        self._re = None
 
     def learn(self, text, command="", free=False):
         """Learn sensitive values. `free` text (logs) is only read in fixed shapes."""
@@ -1242,13 +1382,15 @@ class Redactor:
                     self.add_name(kind, match.group(1))
         if free:
             return
+        for value in users_in_text(text):
+            self.add_user(value)
         for line in text.splitlines():
             match = LABEL_LINE.match(line)
             if match:
                 label = " ".join(match.group(1).lower().split())
                 if "username" in label or label == "user name":
-                    self.add_name("user", match.group(2))
-                elif NAME_LABELS.search(label):
+                    continue
+                if NAME_LABELS.search(label):
                     kind = (
                         "ap"
                         if "ap name" in label
@@ -1297,24 +1439,62 @@ class Redactor:
         n = self.v6.setdefault(addr.compressed, len(self.v6) + 1)
         return f"2001:db8:ffff::{n:x}"
 
-    def _names(self, text):
-        if not self.names:
-            return text
-        if self._name_re is None:
-            ordered = sorted((v for v, _ in self.names.values()), key=len, reverse=True)
-            self._name_re = re.compile(
-                r"(?<![A-Za-z0-9_-])(" + "|".join(re.escape(v) for v in ordered) + r")"
-                r"(?![A-Za-z0-9_-])(?:\.[A-Za-z0-9][A-Za-z0-9-]*)*",
-                re.IGNORECASE,
+    def _patterns(self):
+        """(free-text pattern, words-only pattern), each matched in one pass."""
+        if self._re is None:
+            words = f"(?P<w>{alternation(self.words)})" if self.words else None
+            parts = [words] if words else []
+            if self.names:
+                parts.append(
+                    r"(?<![A-Za-z0-9_-])(?P<n>"
+                    + alternation(v for v, _ in self.names.values())
+                    + r")(?![A-Za-z0-9_-])(?:\.[A-Za-z0-9][A-Za-z0-9-]*)*"
+                )
+            if self.users:
+                parts.append(identity_regex(self.users, "u"))
+            self._re = tuple(
+                re.compile("|".join(p), re.IGNORECASE) if p else None
+                for p in (parts, [words] if words else [])
             )
-        return self._name_re.sub(lambda m: self.names[m.group(1).lower()][1], text)
+        return self._re
 
-    def apply(self, text):
-        for number, word in enumerate(self.words, 1):
-            text = re.sub(
-                re.escape(word), f"REDACTED-{number}", text, flags=re.IGNORECASE
-            )
-        text = self._names(text)
+    def _sub(self, match):
+        kind, value = match.lastgroup, match.group(match.lastgroup).lower()
+        if kind == "w":
+            return self.words[value]
+        return self.names[value][1] if kind == "n" else self.users[value]
+
+    def _free(self, text):
+        """Free text: --redact words, learned names and user identities, one pass."""
+        pattern = self._patterns()[0]
+        if pattern is not None:
+            text = pattern.sub(self._sub, text)
+        text = USER_LINE.sub(
+            lambda m: (
+                m.group(0) if PLACEHOLDER.match(m.group(2)) else m.group(1) + "<user>"
+            ),
+            text,
+        )
+        low = PLACEHOLDER.sub(" ", text).lower()
+        self.found += [v for v, _ in self.names.values() if v.lower() in low]
+        self.found += [u for u in self.users if u in low]
+        self.found += [w for w in self.words if w in low]
+        return text
+
+    def apply(self, text, structured=True):
+        """Redact `text`. In structured output, structured values keep their text."""
+        words_only = self._patterns()[1]
+        lines = []
+        for line in text.split("\n"):
+            start = structured_start(line) if structured else None
+            if start is None:
+                lines.append(self._free(line))
+                continue
+            tail = line[start:]
+            if words_only is not None:
+                tail = words_only.sub(self._sub, tail)
+            lines.append(self._free(line[:start]) + tail)
+        text = "\n".join(lines)
         text = MAC_ANY.sub(self._mac, text)
         known = self.macs
         text = BARE_MAC.sub(
@@ -1328,37 +1508,25 @@ class Redactor:
         text = IPV6.sub(self._v6, text)
         return IPV4.sub(self._v4, text)
 
-    def leftovers(self, text):
-        low = text.lower()
-        found = [v for v, _ in self.names.values() if v.lower() in low]
-        return found + [w for w in self.words if w.lower() in low]
-
 
 def write_capture(folder, report, args):
     """Write redacted raw output. Returns a list of things that could not be identified."""
-    red = Redactor(args.redact)
+    red = Redactor(args.redact, report.identities())  # never --show-usernames
     entries = [(label, cmd, res) for label, cmd, res in report.session.log]
     for label, cmd, res in entries:
         red.learn(res.output, cmd, free=label.startswith(FREE_TEXT_LABELS))
-    for value in (
-        args.host,
-        args.username,
-        report.prompt.strip().rstrip("#>").split("(")[0],
-    ):
-        red.add_name("host" if value != args.username else "user", value)
-    for value in report.users:
-        red.add_name("user", value)
+    for value in (args.host, report.prompt.strip().rstrip("#>").split("(")[0]):
+        red.add_name("host", value)
     for s in report.samples:
         red.add_name("ap", s["ap"])
         red.add_name("ssid", s["ssid"])
     red.add_known_mac(report.mac)
     raw = folder / "raw"
     raw.mkdir()
-    leftovers = []
     for number, (label, cmd, res) in enumerate(entries, 1):
         status = "" if res.ok else f"# FAILED: {res.error}\n"
-        body = red.apply(f"# {cmd}\n{status}{res.output}")
-        leftovers += red.leftovers(body)
+        free = label.startswith(FREE_TEXT_LABELS)
+        body = red.apply(f"# {cmd}\n{status}{res.output}", structured=not free)
         (raw / f"{number:02d}_{label}.txt").write_text(
             body.rstrip("\n") + "\n", encoding="utf-8"
         )
@@ -1369,33 +1537,30 @@ def write_capture(folder, report, args):
         missing.append("AP name")
     if not report.users:
         missing.append("client username")
-    if leftovers:
+    if red.found:
         missing.append("some learned names still appear in the files")
     return missing
 
 
 def write_outputs(folder, report, an, args, lines):
     folder.mkdir(parents=True, exist_ok=False)
-    show = args.show_usernames
-    mask = report.m  # device-sourced text only; `lines` was masked in render()
+    mask = report.m  # free device text only; `lines` was masked in render()
 
     (folder / "findings.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     with (folder / "samples.csv").open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
         writer.writeheader()
-        for row in csv_rows(report, show):
-            writer.writerow(
-                {k: mask(v) if isinstance(v, str) else v for k, v in row.items()}
-            )
+        writer.writerows(csv_rows(report))  # masks per column (see csv_rows)
     events = [
         "Wireless log lines:"
         if report.log
         else f"Wireless log not available: {report.log_error}"
     ]
-    events += (report.log or {}).get("lines", [])
-    for name, text in report.mobility.items():
-        events += ["", f"[{name}]", *text.splitlines()]
-    (folder / "events.txt").write_text(mask("\n".join(events)) + "\n", encoding="utf-8")
+    events += [mask(x) for x in (report.log or {}).get("lines", [])]
+    for name, (text, error) in report.mobility.items():
+        events += ["", f"[{name}]", *(mask(x) for x in text.splitlines())]
+        events += [error] if error else []
+    (folder / "events.txt").write_text("\n".join(events) + "\n", encoding="utf-8")
     if args.capture:
         return write_capture(folder, report, args)
     return None
@@ -1536,6 +1701,9 @@ def main(argv=None):
     if report.incomplete and not report.samples:
         print(f"Stopped: {report.incomplete}", file=sys.stderr)
         return EXIT_FAILED
+    for label, _, result in report.session.log if report.session else ():
+        if not label.startswith(FREE_TEXT_LABELS):  # same rule as the capture
+            report.users |= users_in_text(result.output)
     an = analyse(report)
     lines = render(report, an, args)
     folder = args.output / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -1545,6 +1713,10 @@ def main(argv=None):
     if missing is not None:
         print(
             "CAPTURE: redaction is best-effort. Read every file in raw/ before you share it."
+        )
+        print(
+            "Names in layouts the script does not recognise (for example an AP name "
+            "in mobility text) are not found. Add them with --redact TEXT."
         )
         if missing:
             print(
