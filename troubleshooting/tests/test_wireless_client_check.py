@@ -16,7 +16,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "wireless_client_check.py"
 sys.path.insert(0, str(HERE.parent))
-import wireless_client_check as wcc  # noqa: E402 - path set up above
+import wireless_client_check as wcc
 
 MAC = "aaaa.bbbb.cccc"
 USER = "alice.example"
@@ -1033,6 +1033,7 @@ class CommandLine(Base):
         )
         done = subprocess.run(
             [sys.executable, "-B", "-I", "-c", code],
+            check=False,
             capture_output=True,
             text=True,
             timeout=60,
@@ -1046,7 +1047,7 @@ class CommandLine(Base):
         # Proves the guard above bites: importing netmiko with the block in place raises.
         done = subprocess.run(
             [sys.executable, "-B", "-I", "-c", "import sys; sys.modules['netmiko']=None; import netmiko"],
-            capture_output=True, text=True, timeout=60,
+            check=False, capture_output=True, text=True, timeout=60,
         )  # fmt: skip
         self.assertNotEqual(done.returncode, 0)
 
