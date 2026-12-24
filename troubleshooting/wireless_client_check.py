@@ -112,6 +112,9 @@ class Limits:
 
 
 KEY_METRICS = ("state", "rssi", "snr", "util", "interference")
+# An unknown in any of these blocks the all-clear. "run": an offline capture
+# that cannot show how many samples the original run took.
+BLOCKING = (*KEY_METRICS, "run")
 METRIC_NAMES = {
     "state": "Client state",
     "rssi": "RSSI",
@@ -123,6 +126,7 @@ METRIC_NAMES = {
     "retries": "Data retry rate",
     "drops": "Tx drop rate",
     "log": "Wireless log history",
+    "run": "Samples taken by the original run",
 }
 NEXT = {
     "state": "The client is not in Run. It may be joining, failing authentication or held. Read events.txt.",
@@ -585,6 +589,7 @@ class Report:
     login: str = ""
     show_users: bool = False
     offline: str = ""  # set for an offline re-check
+    unverified: str = ""  # offline: why the sample count cannot be confirmed
 
     def identities(self):
         """The strings that identify a user. The one set every output masks."""
@@ -815,7 +820,7 @@ class Analysis:
 
     @property
     def key_unknown(self):
-        return [m for m, _ in self.unknown if m in KEY_METRICS]
+        return [m for m, _ in self.unknown if m in BLOCKING]
 
 
 def counter_pairs(samples):
@@ -956,53 +961,97 @@ def verdict_lines(an, report):
     return lines
 
 
+def sample_reason(s, key):
+    """Why sample `s` gave no value for `key` (s is present or unreadable)."""
+    if not s["present"]:
+        why = "; ".join(f"{k}: {v}" for k, v in s["why"].items() if v)
+        return "client could not be read" + (f" ({why})" if why else "")
+    return s["why"].get(SAMPLE_GROUP.get(key, "detail")) or "value not in the output"
+
+
+def unread_samples(samples, key):
+    """The per-sample unknown rule: [(index, reason)] for every sample that
+    should have given `key` and did not.
+
+    A sample where the client is present, or where it could not be read at all
+    (absent == "unreadable"), should give every per-sample metric. A sample
+    where the client was confirmed not on the controller (absent ==
+    "not_found") gives none; analyse() covers each such sample with a finding.
+    """
+    return [
+        (s["index"], sample_reason(s, key))
+        for s in samples
+        if s["absent"] != "not_found" and (not s["present"] or s[key] is None)
+    ]
+
+
+def describe_unread(misses, samples):
+    """One reason text; samples are named when the run took more than one."""
+    if len(samples) == 1:
+        return misses[0][1]
+    by_reason = {}
+    for index, reason in misses:
+        by_reason.setdefault(reason, []).append(str(index))
+    return "; ".join(
+        f"not read at sample{'s' if len(idx) > 1 else ''} {', '.join(idx)}: {reason}"
+        for reason, idx in by_reason.items()
+    )
+
+
+SAMPLE_GROUP = {"rssi": "detail", "snr": "detail", "state": "detail", "rate": "detail",
+                "util": "rf", "interference": "rf", "noise": "rf"}  # fmt: skip
+
+
 def analyse(report):
     limits = Limits(report.relaxed)
     an = Analysis()
     samples = report.samples
     present = [s for s in samples if s["present"]]
-    group = {"rssi": "detail", "snr": "detail", "state": "detail", "rate": "detail",
-             "util": "rf", "interference": "rf", "noise": "rf"}  # fmt: skip
 
-    def values(key):
-        return [s[key] for s in present if s[key] is not None]
-
-    def add_unknown(key, reason=None):
-        if reason is None:
-            if not present:
-                reason = "client not readable on the controller"
-            else:
-                reason = next(
-                    (
-                        s["why"].get(group.get(key, "detail"))
-                        for s in present[::-1]
-                        if s["why"].get(group.get(key, "detail"))
-                    ),
-                    "value not in the output",
-                )
+    def add_unknown(key, reason):
         an.unknown.append((key, reason))
+
+    def judged(key):
+        """Values from the samples that read `key`. If any sample that should
+        have read it did not, `key` is UNKNOWN for the run (no all-clear), and
+        the values that were read still give their findings."""
+        vals = [s[key] for s in present if s[key] is not None]
+        misses = unread_samples(samples, key)
+        if misses:
+            add_unknown(key, describe_unread(misses, samples))
+        elif not vals:
+            add_unknown(
+                key,
+                "no sample was taken"
+                if not samples
+                else "client not found on the controller",
+            )
+        return vals
 
     def finding(title, detail, key, threshold_key=None, threshold_text=None):
         thr = threshold_text or (limits.text(threshold_key) if threshold_key else "")
         an.findings.append((title, detail, thr, NEXT[key]))
         an.finding_keys.append(key)
 
-    if not present:
-        if any(s["absent"] == "not_found" for s in samples):
-            finding(
-                "Client not on the controller",
-                "not in 'show wireless client summary'",
-                "absent",
-                threshold_text="n/a",
+    # Every not_found sample is covered by a finding: "not on the controller"
+    # (before the client was first seen, or in every sample) or "disappeared".
+    before = [s["index"] for s in samples if s["absent"] == "not_found"]
+    if present:
+        before = [i for i in before if i < present[0]["index"]]
+    if before:
+        detail = "not in 'show wireless client summary'"
+        if present:
+            gap = (
+                f"sample {before[0]}"
+                if len(before) == 1
+                else f"samples {before[0]}-{before[-1]}"
             )
-        for key in KEY_METRICS:
-            add_unknown(key, "client not found on the controller")
+            detail = (
+                f"not on the controller at {gap}; it appeared at sample "
+                f"{present[0]['index']}"
+            )
+        finding("Client not on the controller", detail, "absent", threshold_text="n/a")
     if len(samples) > 1:
-        if present and present[0]["index"] > 1 and samples[0]["absent"] == "not_found":
-            an.notes.append(
-                "Client was not on the controller at sample 1; it appeared at "
-                f"sample {present[0]['index']}."
-            )
         was = False  # False: not seen yet, True: seen, None: gone
         for s in samples:
             if s["present"]:
@@ -1029,56 +1078,47 @@ def analyse(report):
                 )
                 an.notes.append(text)
                 an.contrib.append(("roaming", text))
+    # The per-sample metrics, all through judged() (one rule, see unread_samples).
+    states = judged("state")
+    if states:
+        bad = [x for x in states if x.strip().lower() != "run"]
+        an.values["state"] = states[-1]
+        if bad:
+            finding(
+                "Client not in Run",
+                f"state {bad[-1]}",  # structured value: never masked
+                "state",
+                threshold_text="must be Run",
+            )
+    for key, name, lim in (
+        ("rssi", "Weak signal", "rssi_warn"),
+        ("snr", "Low SNR", "snr_warn"),
+    ):
+        vals = judged(key)
+        if vals:
+            an.values[key] = (min(vals), max(vals))
+        if vals and min(vals) < limits.v(lim):
+            word = ""
+            if key == "rssi" and min(vals) < limits.v("rssi_poor"):
+                word = f" (poor: below {THRESHOLDS['rssi_poor'].strict} dBm, OURS)"
+            finding(
+                name,
+                f"{key.upper()} {min(vals)} (highest {max(vals)}){word}",
+                key,
+                lim,
+            )
+    # A --band conflict is no special case: the sample's RF values are None
+    # with a reason, so judged() makes the RF metrics UNKNOWN for the run.
+    for key, name, lim in (("util", "Busy channel", "util_warn"),
+                           ("noise", "High noise", "noise_warn"),
+                           ("interference", "Interference", "interference_warn")):  # fmt: skip
+        vals = judged(key)
+        if not vals:
+            continue
+        an.values[key] = (min(vals), max(vals))
+        if max(vals) > limits.v(lim):
+            finding(name, f"{METRIC_NAMES[key]} {max(vals)}", key, lim)
     if present:
-        states = values("state")
-        if states:
-            bad = [x for x in states if x.strip().lower() != "run"]
-            an.values["state"] = states[-1]
-            if bad:
-                finding(
-                    "Client not in Run",
-                    f"state {bad[-1]}",  # structured value: never masked
-                    "state",
-                    threshold_text="must be Run",
-                )
-        else:
-            add_unknown("state")
-        for key, name, lim in (
-            ("rssi", "Weak signal", "rssi_warn"),
-            ("snr", "Low SNR", "snr_warn"),
-        ):
-            vals = values(key)
-            if not vals:
-                add_unknown(key)
-                continue
-            an.values[key] = (min(vals), max(vals))
-            if min(vals) < limits.v(lim):
-                word = ""
-                if key == "rssi" and min(vals) < limits.v("rssi_poor"):
-                    word = f" (poor: below {THRESHOLDS['rssi_poor'].strict} dBm, OURS)"
-                finding(
-                    name,
-                    f"{key.upper()} {min(vals)} (highest {max(vals)}){word}",
-                    key,
-                    lim,
-                )
-        conflicts = [s["index"] for s in present if s.get("band_conflict")]
-        for key, name, lim in (("util", "Busy channel", "util_warn"),
-                               ("noise", "High noise", "noise_warn"),
-                               ("interference", "Interference", "interference_warn")):  # fmt: skip
-            vals = values(key)
-            if not vals:
-                add_unknown(key)
-                continue
-            an.values[key] = (min(vals), max(vals))
-            if max(vals) > limits.v(lim):
-                finding(name, f"{METRIC_NAMES[key]} {max(vals)}", key, lim)
-            if conflicts:
-                add_unknown(
-                    key,
-                    f"RF check skipped at sample {conflicts[0]} (--band conflicts with "
-                    "the Protocol band), so the RF readings do not cover every sample",
-                )
         bands = {s["band"] for s in present if s["band"]}
         if "24ghz" in bands:
             text = "Client is on 2.4 GHz (OURS). " + NEXT["band"]
@@ -1135,6 +1175,8 @@ def analyse(report):
                 text = f"{label}: {total} {span}. Check the client's key/credentials."
                 an.notes.append(text)
                 an.contrib.append(("link", text))
+    if report.unverified:
+        add_unknown("run", report.unverified)
     if report.log is None:
         an.unknown.append(("log", report.log_error or "log not collected"))
     else:
@@ -1248,10 +1290,31 @@ def mask_text(text, identities, placeholder="<user>"):
     return USER_LINE.sub(lambda m: m.group(1) + placeholder, text)
 
 
+# C0 and C1 controls except tab and newline, DEL, and the bidi controls.
+CONTROLS = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def no_controls(text):
+    """Escape control characters (kept visible as \\xNN or \\uNNNN). Every text the
+    script prints or saves goes through this; tabs and newlines are kept."""
+    return CONTROLS.sub(
+        lambda m: (
+            f"\\x{ord(m.group(0)):02x}"
+            if ord(m.group(0)) < 0x100
+            else f"\\u{ord(m.group(0)):04x}"
+        ),
+        str(text).replace("\r\n", "\n"),
+    )
+
+
 def safe_cell(value):
     # Prevent Excel formula evaluation for device-supplied strings.
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
-        return "'" + value
+    if isinstance(value, str):
+        value = no_controls(value)
+        if value.startswith(("=", "+", "-", "@")):
+            return "'" + value
     return "" if value is None else value
 
 
@@ -1349,7 +1412,7 @@ def render(report, an, args):
         lines.append("UNKNOWN (could not be read):")
         for key, reason in an.unknown:
             lines.append(
-                f"- {METRIC_NAMES.get(key, key)}{' [key]' if key in KEY_METRICS else ''}: {reason}"
+                f"- {METRIC_NAMES.get(key, key)}{' [key]' if key in BLOCKING else ''}: {reason}"
             )
     present = [s for s in report.samples if s["present"]]
     if present:
@@ -1643,6 +1706,17 @@ class Redactor:
         self.found += [w for w in self.words if w in low]
         return text
 
+    def _label(self, text):
+        """Device or script wording (label text, the `# show ...` and `# FAILED:`
+        lines): a username equal to one of its words must not change it. Names
+        and --redact words are still removed from it."""
+        pattern = self._patterns()[2]
+        return text if pattern is None else pattern.sub(self._sub, text)
+
+    def apply_header(self, text):
+        """Redact the `# command` and `# FAILED: error` lines of a capture file."""
+        return self._addresses(self._label(text))
+
     def apply(self, text, structured=True):
         """Redact `text`. In structured output, structured values keep their text."""
         words_only = self._patterns()[1]
@@ -1652,13 +1726,7 @@ class Redactor:
             if start is None and structured:
                 start = label_end(line)
                 if start is not None:
-                    # Label text is the device's wording: a username equal to a
-                    # label word must not change it. Names and --redact words are
-                    # still removed from it.
-                    label = line[:start]
-                    if self._patterns()[2] is not None:
-                        label = self._patterns()[2].sub(self._sub, label)
-                    lines.append(label + self._free(line[start:]))
+                    lines.append(self._label(line[:start]) + self._free(line[start:]))
                     continue
             if start is None:
                 lines.append(self._free(line))
@@ -1666,8 +1734,15 @@ class Redactor:
             tail = line[start:]
             if words_only is not None:
                 tail = words_only.sub(self._sub, tail)
-            lines.append(self._free(line[:start]) + tail)
-        text = "\n".join(lines)
+            label = LABEL_LINE.match(line)
+            if label and label.start(2) == start:  # a known structured label
+                lines.append(self._label(line[:start]) + tail)
+            else:  # a summary row: the MAC and the AP name before the columns
+                lines.append(self._free(line[:start]) + tail)
+        return self._addresses("\n".join(lines))
+
+    def _addresses(self, text):
+        """MAC and IP redaction, applied to every line."""
         text = MAC_ANY.sub(self._mac, text)
         known = self.macs
         text = BARE_MAC.sub(
@@ -1697,11 +1772,12 @@ def write_capture(folder, report, args):
     raw = folder / "raw"
     raw.mkdir()
     for number, (label, cmd, res) in enumerate(entries, 1):
-        status = "" if res.ok else f"# FAILED: {res.error}\n"
+        status = "" if res.ok else f"\n# FAILED: {res.error}"
         free = label.startswith(FREE_TEXT_LABELS)
-        body = red.apply(f"# {cmd}\n{status}{res.output}", structured=not free)
+        body = red.apply_header(f"# {cmd}{status}") + "\n"
+        body += red.apply(res.output, structured=not free)
         (raw / f"{number:02d}_{label}.txt").write_text(
-            body.rstrip("\n") + "\n", encoding="utf-8"
+            no_controls(body.rstrip("\n") + "\n"), encoding="utf-8"
         )
     info = [
         f"samples_requested: {report.requested}",
@@ -1728,7 +1804,8 @@ def write_outputs(folder, report, an, args, lines):
     folder.mkdir(parents=True, exist_ok=False)
     mask = report.m  # free device text only; `lines` was masked in render()
 
-    (folder / "findings.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    text = no_controls("\n".join(lines) + "\n")
+    (folder / "findings.txt").write_text(text, encoding="utf-8")
     with (folder / "samples.csv").open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
         writer.writeheader()
@@ -1742,7 +1819,9 @@ def write_outputs(folder, report, an, args, lines):
     for name, (text, error) in report.mobility.items():
         events += ["", f"[{name}]", *(mask(x) for x in text.splitlines())]
         events += [error] if error else []
-    (folder / "events.txt").write_text("\n".join(events) + "\n", encoding="utf-8")
+    (folder / "events.txt").write_text(
+        no_controls("\n".join(events) + "\n"), encoding="utf-8"
+    )
     if args.capture:
         return write_capture(folder, report, args)
     return None
@@ -1822,7 +1901,7 @@ def parse_run_info(text, notes):
         key, _, value = line.partition(":")
         key, value = key.strip(), value.strip()
         if key in ("samples_requested", "samples_taken"):
-            if value.isdigit() and int(value) <= 1000:
+            if re.fullmatch(r"[0-9]{1,4}", value) and int(value) <= 1000:
                 info[key] = int(value)
             else:
                 notes.append(f"run_info.txt: ignored an unusable value for {key}.")
@@ -1889,11 +1968,6 @@ def load_capture(folder):
             f"Capture folder: ignored {ignored} entries that are not capture files."
         )
     info = parse_run_info(info_text, notes) if info_text is not None else {}
-    if info_text is None:
-        notes.append(
-            "The capture has no run_info.txt, so it cannot show whether the original "
-            "run took all its samples."
-        )
     return files, info, notes
 
 
@@ -1941,6 +2015,7 @@ def replay_check(folder, args):
     taken = max(indexes)
     if taken > 1000:
         raise CheckStop("the capture claims more than 1000 samples")
+    missing = sorted(set(range(1, taken + 1)) - set(indexes))
     mac = capture_client(files)
     log = LOG_HOURS.search(files.get("wireless_log", ("", None))[0])
     hours = int(log.group(1)) if log and 1 <= int(log.group(1)) <= 720 else None
@@ -1957,11 +2032,24 @@ def replay_check(folder, args):
         collect(sess, report, taken, 0, hours)
     except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - keep partial results
         report.incomplete = f"interrupted ({type(error).__name__})"
+    # A sample with no files at all was not taken (or was lost): not counted as done.
+    report.samples = [s for s in report.samples if s["index"] not in missing]
     report.requested = max(info.get("samples_requested", taken), taken)
     if not report.incomplete and info.get("incomplete"):
         report.incomplete = "the original run stopped: " + info["incomplete"]
+    elif not report.incomplete and missing:
+        shown = ", ".join(map(str, missing[:10])) + (
+            " ..." if len(missing) > 10 else ""
+        )
+        report.incomplete = f"the capture has no files for sample{'s' if len(missing) > 1 else ''} {shown}"
     elif not report.incomplete and report.requested > len(report.samples):
         report.incomplete = "the original run took fewer samples than requested"
+    if "samples_requested" not in info:
+        # Without it a run stopped after its last saved sample looks complete.
+        report.unverified = (
+            "the capture has no run_info.txt with a usable samples_requested, so it "
+            "cannot show that the original run took all its samples"
+        )
     return report
 
 
@@ -2124,7 +2212,7 @@ def open_session(host, username, password):
 def publish(report, args):
     """Analyse, write and print. Shared by the live run and the offline re-check."""
     if report.incomplete and not report.samples:
-        print(f"Stopped: {report.incomplete}", file=sys.stderr)
+        print(no_controls(f"Stopped: {report.incomplete}"), file=sys.stderr)
         return EXIT_FAILED
     for label, _, result in report.session.log if report.session else ():
         if not label.startswith(FREE_TEXT_LABELS):  # same rule as the capture
@@ -2133,8 +2221,8 @@ def publish(report, args):
     lines = render(report, an, args)
     folder = args.output / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     missing = write_outputs(folder, report, an, args, lines)
-    print("\n".join(lines))
-    print("Output:", folder.resolve())
+    print(no_controls("\n".join(lines)))
+    print("Output:", no_controls(folder.resolve()))
     if missing is not None:
         print(
             "CAPTURE: redaction is best-effort. Read every file in raw/ before you share it."
@@ -2150,7 +2238,7 @@ def publish(report, args):
                 + ". Check those values by hand."
             )
     if report.incomplete:
-        print(f"Stopped early: {report.incomplete}", file=sys.stderr)
+        print(no_controls(f"Stopped early: {report.incomplete}"), file=sys.stderr)
         return EXIT_FAILED
     return EXIT_FINDINGS if an.findings or an.key_unknown else EXIT_OK
 

@@ -81,17 +81,19 @@ Reading the summary:
 
 - `LIKELY CAUSE`: above the finding list (section 4a).
 - `RESULT: N FINDING(S)`: each finding gives the value seen, the threshold with its source tag, and a short next step.
-- `RESULT: INCOMPLETE`: a key metric (state, RSSI, SNR, channel utilisation, interference) could not be read. There is no all-clear in that case. The `UNKNOWN` list says why for each metric.
-- `RESULT: NO PROBLEMS FOUND in the metrics that were read`: every key metric was read and nothing crossed a threshold. Other metrics may still be listed as UNKNOWN.
+- `RESULT: INCOMPLETE`: a key metric (state, RSSI, SNR, channel utilisation, interference) could not be read in every sample, or (offline) the capture cannot show that the original run took all its samples. There is no all-clear in that case. The `UNKNOWN` list says why for each metric and, with `--repeat`, which samples.
+- `RESULT: NO PROBLEMS FOUND in the metrics that were read`: every key metric was read in every sample, the client was on the controller in every sample, and nothing crossed a threshold. Other metrics may still be listed as UNKNOWN. This is the only exit 0.
 - `Notes` are not problems: a 2.4 GHz client, decrypt or MIC failures (in repeat mode only when rising), roams between samples, a client that reconnected, and warnings about the controller version.
 
 Counters (retries, drops, decrypt, MIC) on the controller are cumulative since the client associated. With one sample the script judges the cumulative value. With `--repeat` it judges the change between samples; a counter that went down means the client reconnected, and that interval is not judged. Retries and drops are judged only when at least 100 packets were sent in the window.
 
 In repeat mode it also reports AP or BSSID changes (roams), a client that disappears from the controller, and the lowest and highest RSSI and SNR.
 
+One rule for unknowns across samples: a per-sample metric (state, RSSI, SNR, channel utilisation, noise, interference) is UNKNOWN for the whole run if any sample that should have read it did not, for whatever reason (a rejected auto-rf command, an AP name with unusual characters, a band that cannot be told after a roam, a `--band` conflict, a missing RSSI line, or a sample where the client could not be read at all). The UNKNOWN line names those samples and why. Values that were read in other samples still give their findings, so a real problem is never hidden, but they never give an all-clear on their own. A sample where the controller's summary clearly shows the client is not there reads no metrics and is always a finding: `Client not on the controller` (before the client first appears, or in every sample) or `Client disappeared` (after it was seen).
+
 The band comes from the Protocol and Channel text. If it cannot be told with certainty (for example 802.11ax on channel 36 could be 5 or 6 GHz), there are two ways out:
 
-- `--band 5` (or `24`, `6`) sets it by hand. If the Protocol text clearly names another band, the conflict is printed as a warning, the RF check is skipped and the RF metrics are UNKNOWN, so there is no all-clear from the wrong radio. With `--repeat`, one conflicting sample is enough: the RF metrics are UNKNOWN for the run, even if other samples read them.
+- `--band 5` (or `24`, `6`) sets it by hand. If the Protocol text clearly names another band, the conflict is printed as a warning, the RF check is skipped and the RF metrics are UNKNOWN, so there is no all-clear from the wrong radio. With `--repeat` this follows the rule above: one conflicting sample makes the RF metrics UNKNOWN for the run.
 - If the detail output has an `AP slot` value, the script asks `show ap auto-rf` for each band and accepts a band only if its block has a `Slot ID` equal to that slot **and** lists the client's serving channel, and exactly one band matches. Otherwise the band stays `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess.
 
 The RF block used is always the client's radio when that can be checked. If the client's `AP slot` and the block's `Slot ID` are both known and differ, the block is not used and the RF metrics are UNKNOWN. If the client's slot is unknown, a single block is used (the command already names the band) and several blocks are refused. If the client's slot is known and a block has a missing or unreadable `Slot ID`, that block is not used either, so the RF metrics are UNKNOWN. A single block is used only when the client's slot is unknown. **The `AP slot` label comes from Cisco's documentation of other client commands and is unverified in the 17.12 client detail output.**
@@ -158,7 +160,8 @@ To change a threshold, edit its row in `THRESHOLD_TABLE` and keep its tag honest
 4. `--show-usernames` never affects the capture files.
 5. Share the `raw/` folder, plus which controller version and what looked wrong.
 6. `raw/run_info.txt` records the number of samples requested and taken, whether the run stopped early, and a manual `--band`. It holds no names.
-7. Label text in the files (the words before ` : ` on a line such as `Client Username : ...`) is never changed by user masking, so a username that equals a label word (for example `Client` or `Number`) cannot alter the labels. Names and `--redact` words are still removed from label text. Only multi-word labels are protected this way.
+7. Label text in the files (the words before ` : ` on a line such as `Client Username : ...`) is never changed by user masking, so a username that equals a label word (for example `Client` or `Number`) cannot alter the labels. This covers the labels the script parses (for example `Client State`, `Client MAC Address`, `Number of Packets Sent to Client`), any other multi-word label, and the `# show ...` and `# FAILED: ...` lines at the top of each file. Names, `--redact` words, MACs and IPs are still removed from them.
+8. Control characters (escape codes, bell, backspace, NUL, C1 codes and bidirectional-text controls) from the controller or a capture are written as visible `\xNN` or `\uNNNN` text on screen and in every file. Tabs and newlines are kept.
 
 ### Workflow: capture, review, share, re-check
 
@@ -170,7 +173,8 @@ To change a threshold, edit its row in `THRESHOLD_TABLE` and keep its tag honest
 `--from-capture DIR` takes the run folder or its `raw/` folder. It reads `NN_label.txt` files and `run_info.txt` and nothing else (other entries are ignored and counted). The result goes through the same parsers, findings, likely-cause verdict, masking and exit codes as a live run. It prints and writes `OFFLINE RE-CHECK ... captured data may be old`. Things to know:
 
 - The client is identified from the files (the MAC in their command lines, else the detail output). Values are the redactor's placeholders (MACs such as `0200.0000.0001`, `AP-1`, `198.51.100.1`, `USER-1`, `SSID-1`), and they parse. A folder with more than one client is an error.
-- Repeat samples are read from the `_s1`, `_s2` ... labels. `run_info.txt` says how many were requested; if the original run stopped early the re-check is `INCOMPLETE` (exit 1), never an all-clear. An older capture without `run_info.txt` is read with a note saying it cannot show that.
+- Repeat samples are read from the `_s1`, `_s2` ... labels. `run_info.txt` says how many were requested; if the original run stopped early the re-check is `INCOMPLETE` (exit 1), never an all-clear. A sample with no files at all (for example `_s2` missing between `_s1` and `_s3`) is not counted as done, and the re-check is `INCOMPLETE` (exit 1) naming it.
+- A capture without `run_info.txt` (made before it existed), or whose `samples_requested` is unusable, cannot show that the original run took all its samples: a run stopped after its last saved sample looks the same as a complete one. It is read, its findings are reported, but it never gives an all-clear: `Samples taken by the original run` is a key UNKNOWN and the exit is 3.
 - The log window comes from the log command in the capture. A manual `--band` is taken from `run_info.txt` unless you give `--band`. Thresholds are strict unless you pass `--relaxed`.
 - A missing, empty, oversized (over 4 MB), symlinked or non-UTF-8 file makes its metrics UNKNOWN with the reason; it is never read as healthy. A folder with no capture files, or two clients, exits 1 with a message.
 - File content is data only: it is never run, never used to build a path, symbolic links are not followed, and the input folder is never modified.

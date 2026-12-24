@@ -335,12 +335,14 @@ class OfflineRoundTrip(OfflineBase):
         self.assertIn("RESULT: INCOMPLETE", self.stdout)
         self.assertNotIn("NO PROBLEMS", self.stdout)
 
-    def test_capture_without_run_info_is_read_with_a_note(self):
+    def test_capture_without_run_info_is_read_but_gives_no_all_clear(self):
+        # round 5: without run_info a stopped run cannot be told from a complete one
         _, live_dir = self.live()
         copy = self.copy_of(live_dir)
         (copy / "raw" / "run_info.txt").unlink()
-        self.assertEqual(self.offline(copy), 0)
+        self.assertEqual(self.offline(copy), 3)
         self.assertIn("run_info", self.stdout)
+        self.assertNotIn("NO PROBLEMS", self.stdout)
 
     def test_hostile_run_info_is_sanitised(self):
         _, live_dir = self.live()
