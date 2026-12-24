@@ -1,0 +1,143 @@
+# Wireless client check: why is this one client slow or dropping?
+
+`wireless_client_check.py` looks at ONE wireless client on a Catalyst 9800 (IOS XE 17.12) and lists the likely causes of slow speed or drops and roaming. It reads from the controller over SSH with Netmiko. It sends `show` commands only.
+
+> **Status: the parsers have not been tested against a real 17.12 controller.** Cisco publishes no sample of the 17.12 client detail output, and the script was built from Cisco's field names and the command reference. The tests use made-up output. If a metric shows as UNKNOWN on your controller, use `--capture` (section 6) and share the redacted files so the parser can be fixed.
+
+## 1. What it does and does not do
+
+Does:
+
+- Finds the client by MAC, or by IP through the controller's device-tracking table.
+- Takes one snapshot, or several (`--repeat`), and judges signal, SNR, rate, retries, drops, channel load, noise, interference, client state, and the wireless log history (associations and delete events).
+- Writes a summary, a CSV and the raw event text, with usernames masked.
+
+Does not:
+
+- Change anything on the controller. It sends only `show` commands, with no pipe, no `redirect`, no `debug`, no `internal`, no `clear` and no configuration mode. Every command is checked in code before it is sent, and every MAC, IP, AP name and hour value is validated before it goes into a command.
+- Find a client by username. Cisco documents no command for that. Use the MAC or the IP.
+- Judge mobility history or mobility statistics. There is no sample of that output, so the raw text is shown (masked) and not interpreted.
+- Work on a client that is not connected. Live metrics need the device to be associated at the time.
+
+Note: Netmiko itself sends `terminal length 0` and `terminal width 511` when it connects. These are session display settings and change no configuration. The script cannot prevent them.
+
+## 2. Install and run
+
+Python 3.10 or later and Netmiko 4.x.
+
+```
+cd /path/to/repo
+python3 -m venv .venv
+. .venv/bin/activate
+pip install "netmiko>=4,<5"
+```
+
+Examples (use placeholders like these; the script prompts for the SSH password):
+
+```
+python troubleshooting/wireless_client_check.py --host 192.0.2.10 --username user --mac aaaa.bbbb.cccc
+python troubleshooting/wireless_client_check.py --host host.example --ip 192.0.2.50 --log-hours 4
+python troubleshooting/wireless_client_check.py --host host.example --mac aa:aa:bb:bb:cc:cc --repeat 10 --interval 30
+python troubleshooting/wireless_client_check.py --host host.example --mac aaaa.bbbb.cccc --capture
+```
+
+If you give neither `--mac` nor `--ip`, it asks for one. `--help` works without Netmiko installed.
+
+## 3. Options
+
+| Option | Meaning |
+| --- | --- |
+| `--mac MAC` | Client MAC in any common format (dotted, colon, dash or 12 hex digits). Normalised to dotted form. |
+| `--ip ADDRESS` | Client IPv4 or IPv6 address. Looked up with `show wireless device-tracking database ip`. Stops if there is no match, or the address maps to more than one MAC. Cannot be used with `--mac`. |
+| `--host` | Controller IP or DNS name. Asked for if missing. |
+| `--username` | SSH login username. Asked for if missing. The password is always prompted and never stored. |
+| `--repeat N` | Number of samples. Default 1. |
+| `--interval SECONDS` | Wait between samples. Default 60, minimum 10. |
+| `--log-hours N` | Hours of wireless log to read. Default 1. Reading the log can be slow; if it fails, the run continues and the log metrics are UNKNOWN. |
+| `--relaxed` | Use the relaxed thresholds (section 5). The default is strict, for a mix of voice, video and data. |
+| `--capture` | Also write redacted raw command output to `raw/` (section 6). |
+| `--show-usernames` | Show client usernames instead of `<user>` in the on-screen summary and the report files. It never unmasks the capture files. |
+| `--accept-crash-risk` | Run the client detail command even on 17.12.x below 17.12.5 (see section 7). |
+| `--output DIR` | Where reports go. Default `ts_reports`. |
+
+Exit codes: `0` everything checked and nothing wrong; `1` the run failed or was stopped (for example the crash gate, or an IP that does not resolve); `2` usage error; `3` findings, or a key metric could not be read.
+
+## 4. Output and how to read it
+
+Each run writes `<output>/<timestamp>/`:
+
+- `findings.txt`: the same summary that is printed on screen.
+- `samples.csv`: one row per sample (values from the detail and RF output; text cells that start with `=`, `+`, `-` or `@` are prefixed with `'` so Excel does not run them).
+- `events.txt`: the wireless log lines, plus the raw mobility history and mobility statistics text.
+- `raw/`: only with `--capture`.
+
+Reading the summary:
+
+- `RESULT: N FINDING(S)`: each finding gives the value seen, the threshold with its source tag, and a short next step.
+- `RESULT: INCOMPLETE`: a key metric (state, RSSI, SNR, channel utilisation, interference) could not be read. There is no all-clear in that case. The `UNKNOWN` list says why for each metric.
+- `RESULT: NO PROBLEMS FOUND in the metrics that were read`: every key metric was read and nothing crossed a threshold. Other metrics may still be listed as UNKNOWN.
+- `Notes` are not problems: a 2.4 GHz client, decrypt or MIC failures (in repeat mode only when rising), roams between samples, a client that reconnected, and warnings about the controller version.
+
+Counters (retries, drops, decrypt, MIC) on the controller are cumulative since the client associated. With one sample the script judges the cumulative value. With `--repeat` it judges the change between samples; a counter that went down means the client reconnected, and that interval is not judged. Retries and drops are judged only when at least 100 packets were sent in the window.
+
+In repeat mode it also reports AP or BSSID changes (roams), a client that disappears from the controller, and the lowest and highest RSSI and SNR.
+
+The band comes from the Protocol and Channel text. If it cannot be told with certainty (for example 802.11ax on channel 36 could be 5 or 6 GHz), the band is `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess.
+
+## 5. Thresholds
+
+All values are in one table, `THRESHOLD_TABLE`, near the top of the script. Each has a strict value (the default) and a relaxed value (`--relaxed`), each with a source tag, printed in every finding:
+
+- **CISCO**: stated on a Cisco page, read 2026-12-24.
+- **UNVERIFIED**: from a Cisco page seen only as a search snippet.
+- **OURS**: our choice. Cisco publishes none.
+
+| Threshold | Unit | Strict | Relaxed |
+| --- | --- | --- | --- |
+| RSSI warn below | dBm | -67 (UNVERIFIED) | -80 (CISCO, RRM coverage default) |
+| RSSI called poor below | dBm | -75 (OURS) | -75 (OURS) |
+| SNR warn below | dB | 25 (UNVERIFIED) | 20 (OURS) |
+| Channel utilisation warn above | % | 40 (UNVERIFIED, voice deployment guidance) | 80 (CISCO, RRM default) |
+| Serving-channel noise warn above | dBm | -70 (CISCO, RRM default) | -70 (CISCO) |
+| Interference warn above | % | 10 (CISCO, RRM default) | 10 (CISCO) |
+| Data retries / packets sent above | % | 10 (OURS) | 10 (OURS) |
+| Tx drops / packets sent above | % | 1 (OURS) | 1 (OURS) |
+| Packets needed before judging retries/drops | packets | 100 (OURS) | 100 (OURS) |
+| Rate poor at MCS or lower | MCS | 2 (OURS) | 2 (OURS) |
+| Rate poor at legacy rate or lower | Mbps | 12 (OURS) | 12 (OURS) |
+| Associations in log above | per hour | 6 (OURS) | 6 (OURS) |
+
+"Poor" only changes the wording of a weak-signal finding. A warning fires when the value is strictly beyond the threshold (RSSI -67 passes, -68 warns).
+
+Other findings: client not in the Run state (Policy Manager State), the client missing from the controller, and delete events in the log. Notes: 2.4 GHz band, decrypt and MIC failures.
+
+To change a threshold, edit its row in `THRESHOLD_TABLE` and keep its tag honest. To add a new check, add a row, read it with `Limits(...).v("key")` in `analyse()`, and add a finding with a next step in `NEXT`. Update this table; a test fails if a threshold label is missing from this README.
+
+## 6. Capture and share (to get the parser fixed)
+
+1. Run with `--capture` against the affected client. It writes `raw/NN_<name>.txt`, one file per command.
+2. The files are redacted: usernames, MAC addresses (dotted, colon, dash and bare), IPv4 and IPv6 addresses, SSID, WLAN and policy/flex/tag/profile names, AP names, controller host names and serial numbers. The same real value always gets the same placeholder, so relationships survive (for example the client MAC in the summary and the detail match). Times such as `10:22:33` and versions such as `17.12.05` are left alone.
+3. **Redaction is best-effort.** Values are learned from the output itself. If the run could not identify some of them (for example the detail command failed, so the SSID was never seen), the script says so on screen. Read every file in `raw/` before you share it.
+4. `--show-usernames` never affects the capture files.
+5. Share the `raw/` folder, plus which controller version and what looked wrong.
+
+## 7. Crash gate
+
+Cisco's 17.12 release notes list bug CSCwj85091, "Controller unexpectedly reloads while running the show wireless client mac-address detail command", as resolved in 17.12.5. If `show version` reports 17.12.x below 17.12.5, the script stops (exit 1) before sending the detail command, unless you pass `--accept-crash-risk`. Versions written `17.12.05` are read as 17.12.5. For any other release, or an unreadable version, the script warns that the fix was not checked. It does not claim other releases are affected.
+
+## 8. Limits and privacy
+
+- The parsers are untested against a real 17.12 controller. The detail field labels come from Cisco's 17.18 guide.
+- No username lookup.
+- The client device must be connected for live metrics.
+- Mobility history and mobility statistics are shown raw, not judged.
+- Reports describe a person's device and location. Keep them private. `ts_reports/` is in `.gitignore`.
+- Usernames are masked as `<user>` in the report files and on screen unless `--show-usernames`. Masking covers the username the controller reports for the client and `Username:` text in log lines.
+
+## 9. Tests
+
+```
+python3 -B -m unittest discover -s troubleshooting/tests
+```
+
+The tests use a fake SSH object and made-up output in documentation ranges (`192.0.2.0/24`, `2001:db8::/32`).

@@ -1,0 +1,1334 @@
+"""Read-only wireless client check for a Catalyst 9800 (IOS XE 17.12).
+Python 3.10+ and Netmiko 4.x. Sends only `show` commands.
+Example: python wireless_client_check.py --host 192.0.2.10 --mac aaaa.bbbb.cccc
+Exit codes: 0 nothing wrong, 1 run failed, 2 usage error, 3 findings or a key metric unreadable.
+Reports describe a person's device and location. Keep them private.
+"""
+
+import argparse
+import csv
+import getpass
+import ipaddress
+import itertools
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+EXIT_OK, EXIT_FAILED, EXIT_FINDINGS = 0, 1, 3
+
+# --------------------------------------------------------------------------
+# Thresholds. One table. Tags: CISCO = stated on a Cisco page read 2026-12-24,
+# UNVERIFIED = a Cisco page seen only as a search snippet, OURS = our choice.
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Threshold:
+    key: str
+    label: str
+    unit: str
+    strict: float
+    strict_tag: str
+    relaxed: float
+    relaxed_tag: str
+
+
+THRESHOLD_TABLE = (
+    Threshold("rssi_warn", "RSSI warn below", "dBm", -67, "UNVERIFIED", -80, "CISCO"),
+    Threshold("rssi_poor", "RSSI called poor below", "dBm", -75, "OURS", -75, "OURS"),
+    Threshold("snr_warn", "SNR warn below", "dB", 25, "UNVERIFIED", 20, "OURS"),
+    Threshold(
+        "util_warn",
+        "Channel utilisation warn above",
+        "%",
+        40,
+        "UNVERIFIED",
+        80,
+        "CISCO",
+    ),
+    Threshold(
+        "noise_warn",
+        "Serving-channel noise warn above",
+        "dBm",
+        -70,
+        "CISCO",
+        -70,
+        "CISCO",
+    ),
+    Threshold(
+        "interference_warn", "Interference warn above", "%", 10, "CISCO", 10, "CISCO"
+    ),
+    Threshold(
+        "retry_pct", "Data retries / packets sent above", "%", 10, "OURS", 10, "OURS"
+    ),
+    Threshold("drop_pct", "Tx drops / packets sent above", "%", 1, "OURS", 1, "OURS"),
+    Threshold(
+        "min_packets",
+        "Packets needed before judging retries/drops",
+        "packets",
+        100,
+        "OURS",
+        100,
+        "OURS",
+    ),
+    Threshold("rate_mcs", "Rate poor at MCS or lower", "MCS", 2, "OURS", 2, "OURS"),
+    Threshold(
+        "rate_legacy",
+        "Rate poor at legacy rate or lower",
+        "Mbps",
+        12,
+        "OURS",
+        12,
+        "OURS",
+    ),
+    Threshold(
+        "roams_per_hour", "Associations in log above", "per hour", 6, "OURS", 6, "OURS"
+    ),
+)
+THRESHOLDS = {t.key: t for t in THRESHOLD_TABLE}
+
+
+class Limits:
+    """Threshold values for strict (default) or relaxed mode."""
+
+    def __init__(self, relaxed: bool):
+        self.relaxed = relaxed
+
+    def v(self, key):
+        t = THRESHOLDS[key]
+        return t.relaxed if self.relaxed else t.strict
+
+    def text(self, key):
+        t = THRESHOLDS[key]
+        tag = t.relaxed_tag if self.relaxed else t.strict_tag
+        mode = "relaxed" if self.relaxed else "strict"
+        return f"{self.v(key)} {t.unit} ({mode}, {tag})"
+
+
+KEY_METRICS = ("state", "rssi", "snr", "util", "interference")
+METRIC_NAMES = {
+    "state": "Client state",
+    "rssi": "RSSI",
+    "snr": "SNR",
+    "util": "Channel utilisation",
+    "interference": "Interference on the serving channel",
+    "noise": "Noise on the serving channel",
+    "rate": "Current rate",
+    "retries": "Data retry rate",
+    "drops": "Tx drop rate",
+    "log": "Wireless log history",
+}
+NEXT = {
+    "state": "The client is not in Run. It may be joining, failing authentication or held. Read events.txt.",
+    "rssi": "Signal is weak. Check AP placement and coverage, and test closer to the AP.",
+    "snr": "Signal is low or noise is high. Check for interference and AP placement.",
+    "util": "The channel is busy. Check how many clients share this AP and the channel plan.",
+    "noise": "Non-Wi-Fi noise on this channel. Look for interference sources or change channel.",
+    "interference": "Other devices use this channel. Check neighbouring APs and the channel plan.",
+    "retries": "Many frames are resent. Usually weak signal or interference; see RSSI, SNR and interference.",
+    "drops": "The controller is dropping frames to this client. Check retries and signal.",
+    "rate": "The link runs at a very low rate. Check signal; the client may be at the cell edge.",
+    "roams": "The client re-associates often. Check coverage overlap, 802.11k/v/r and the client driver.",
+    "delete": "The controller deleted the client entry. Read the reason in events.txt.",
+    "band": "2.4 GHz is slower and busier. Check whether the client can use 5 GHz.",
+    "absent": "Client is not on the controller. Check it is connected, and the MAC or IP is right.",
+    "dropped": "The client left the controller during sampling. Check events.txt for the reason.",
+}
+
+# --------------------------------------------------------------------------
+# Validation and command building
+# --------------------------------------------------------------------------
+
+MAC_ANY = re.compile(
+    r"(?<![0-9A-Fa-f:-])(?<![0-9A-Fa-f]\.)"
+    r"(?:(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}"
+    r"|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"
+    r"|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})"
+    r"(?![0-9A-Fa-f:-]|\.[0-9A-Fa-f])"
+)
+MAC_INPUT = re.compile(
+    r"(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}|[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+AP_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
+BAND_WORD = {"2.4": "24ghz", "5": "5ghz", "6": "6ghz"}
+
+
+def norm_mac(value):
+    """Return dotted lower-case form, or None if not a MAC."""
+    if not isinstance(value, str) or not MAC_INPUT.fullmatch(value.strip()):
+        return None
+    digits = re.sub(r"[.:-]", "", value.strip()).lower()
+    return f"{digits[0:4]}.{digits[4:8]}.{digits[8:12]}"
+
+
+def valid_ap_name(value):
+    return isinstance(value, str) and AP_NAME.fullmatch(value) is not None
+
+
+def parse_ip(value):
+    try:
+        return ipaddress.ip_address(str(value).strip())
+    except ValueError:
+        return None
+
+
+FORBIDDEN_WORDS = {
+    "redirect", "tofile", "to-file", "debug", "internal", "clear", "configure",
+    "conf", "copy", "delete", "write", "reload", "erase", "terminal", "no",
+}  # fmt: skip
+
+
+def check_command(command):
+    """Refuse anything that is not a plain `show` command. Raises ValueError."""
+    if not isinstance(command, str) or not re.fullmatch(
+        r"show [A-Za-z0-9_.: -]+", command
+    ):
+        raise ValueError("Refused a command that is not a plain show command")
+    if FORBIDDEN_WORDS & {w.lower() for w in command.split()[1:]}:
+        raise ValueError("Refused a command containing a forbidden word")
+    return command
+
+
+def need_mac(mac):
+    value = norm_mac(mac)
+    if value is None:
+        raise ValueError("Invalid MAC address")
+    return value
+
+
+def cmd_detail(mac):
+    return check_command(f"show wireless client mac-address {need_mac(mac)} detail")
+
+
+def cmd_mobility_history(mac):
+    return check_command(
+        f"show wireless client mac-address {need_mac(mac)} mobility history"
+    )
+
+
+def cmd_mobility_stats(mac):
+    return check_command(
+        f"show wireless client mac-address {need_mac(mac)} stats mobility"
+    )
+
+
+def cmd_log(mac, hours):
+    if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= 720:
+        raise ValueError("Invalid hours")
+    return check_command(
+        f"show logging profile wireless start last {hours} hours filter mac {need_mac(mac)}"
+    )
+
+
+def cmd_rf(band, ap):
+    if band not in BAND_WORD.values() or not valid_ap_name(ap):
+        raise ValueError("Invalid band or AP name")
+    return check_command(f"show ap auto-rf dot11 {band} {ap}")
+
+
+# --------------------------------------------------------------------------
+# Session: the only place commands are sent
+# --------------------------------------------------------------------------
+
+REJECTED = re.compile(
+    r"^\s*(%\s*(invalid|incomplete|ambiguous|unrecognized|unknown|error)"
+    r"|command authorization failed|authorization failed|command rejected)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+@dataclass
+class Result:
+    ok: bool
+    output: str = ""
+    error: str = ""
+
+
+class Session:
+    def __init__(self, ssh):
+        self.ssh = ssh
+        self.log = []  # (label, command, Result)
+
+    def run(self, command, label, timeout=120):
+        check_command(command)
+        print("  " + command, flush=True)
+        try:
+            output = self.ssh.send_command(command, read_timeout=timeout)
+        except Exception as error:  # noqa: BLE001 - a failed command must not end the run
+            result = Result(False, "", f"{type(error).__name__}")
+        else:
+            output = output if isinstance(output, str) else ""
+            if REJECTED.search(output):
+                result = Result(False, output, "controller rejected the command")
+            else:
+                result = Result(True, output)
+        self.log.append((label, command, result))
+        return result
+
+
+# --------------------------------------------------------------------------
+# Parsers
+# --------------------------------------------------------------------------
+
+
+def parse_version(text):
+    """Return (major, minor, patch) from `show version` text, or None."""
+    for pattern in (
+        r"IOS[ -]XE Software,?\s+(?:\([^)]*\),?\s*)?(?:[^,\n]*,\s*)?Version\s+(\d+)\.(\d+)\.(\d+)",
+        r"Version\s+(\d+)\.(\d+)\.(\d+)",
+    ):
+        match = re.search(pattern, text or "")
+        if match:
+            return tuple(int(x) for x in match.groups())
+    return None
+
+
+def crash_gate(version):
+    """Return ('block' | 'ok' | 'unchecked', message)."""
+    if version is None:
+        return (
+            "unchecked",
+            "Software version could not be read; the CSCwj85091 fix was not checked.",
+        )
+    major, minor, patch = version
+    shown = f"{major}.{minor}.{patch}"
+    if (major, minor) == (17, 12):
+        if patch < 5:
+            return "block", (
+                f"Controller runs {shown}. Cisco bug CSCwj85091 (controller reloads on "
+                "'show wireless client mac-address <mac> detail') is listed as resolved in "
+                "17.12.5. Upgrade, or rerun with --accept-crash-risk to accept the risk."
+            )
+        return "ok", f"Controller runs {shown} (CSCwj85091 resolved in 17.12.5)."
+    return (
+        "unchecked",
+        f"Controller runs {shown}; the CSCwj85091 fix was not checked for this release.",
+    )
+
+
+def parse_ip_lookup(text, address):
+    """MACs on lines holding `address` as a whole token. Returns a set of dotted MACs."""
+    target = parse_ip(address)
+    found = set()
+    for line in text.splitlines():
+        if any(parse_ip(tok.strip(",;()[]")) == target for tok in line.split()):
+            found.update(norm_mac(m.group(0)) for m in MAC_ANY.finditer(line))
+    return found
+
+
+def parse_summary_row(text, mac):
+    """Find the client's row in `show wireless client summary`."""
+    for line in text.splitlines():
+        tokens = line.split()
+        for i, tok in enumerate(tokens):
+            if norm_mac(tok) == mac:
+                row = {
+                    "ap": tokens[i + 1] if len(tokens) > i + 1 else None,
+                    "state": None,
+                }
+                if len(tokens) > i + 4 and tokens[i + 3].isdigit():
+                    row["state"] = tokens[i + 4]
+                return row
+    return None
+
+
+DETAIL_LABELS = {
+    "mac": ("client mac address",),
+    "ip": ("client ipv4 address",),
+    "username": ("client username",),
+    "ap": ("ap name",),
+    "client_state": ("client state",),
+    "ssid": ("wireless lan network name (ssid)", "ssid"),
+    "bssid": ("bssid",),
+    "protocol": ("protocol",),
+    "channel": ("channel",),
+    "rate": ("current rate",),
+    "pm_state": ("policy manager state",),
+    "rssi": ("radio signal strength indicator",),
+    "snr": ("signal to noise ratio",),
+    "retries": ("number of data retries",),
+    "sent": ("number of packets sent to client",),
+    "drops": ("number of tx total dropped packets",),
+    "decrypt": ("number of decrypt failed packets",),
+    "mic": ("number of mic failed packets",),
+}
+INT_FIELDS = ("rssi", "snr", "retries", "sent", "drops", "decrypt", "mic")
+COUNTERS = ("retries", "sent", "drops", "decrypt", "mic")
+LABEL_LINE = re.compile(r"^\s*([^:]{2,80}?)\s*:\s*(\S.*?)\s*$")
+NO_VALUE = {"", "n/a", "na", "none", "unknown", "-", "<none>", "(none)"}
+
+
+def first_int(value):
+    match = re.search(r"-?\d+", value or "")
+    return int(match.group(0)) if match else None
+
+
+def label_values(text):
+    """Map normalised label -> first value seen. Later repeats never overwrite."""
+    data = {}
+    for line in text.splitlines():
+        match = LABEL_LINE.match(line)
+        if match:
+            data.setdefault(" ".join(match.group(1).lower().split()), match.group(2))
+    return data
+
+
+def parse_detail(text):
+    data = label_values(text)
+    out = {}
+    for field_name, labels in DETAIL_LABELS.items():
+        value = next((data[x] for x in labels if x in data), None)
+        if value is not None and field_name in INT_FIELDS:
+            value = first_int(value)
+        out[field_name] = value
+    if out["username"] is not None and out["username"].strip().lower() in NO_VALUE:
+        out["username"] = None
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def detect_band(protocol, channel):
+    """Return '24ghz', '5ghz', '6ghz' or None. Never guesses."""
+    proto = (protocol or "").lower()
+    word = re.search(r"(2\.4|\b5|\b6)\s*-?\s*ghz", proto)
+    if word:
+        return BAND_WORD[word.group(1).strip()]
+    number = first_int(channel)
+    gens = set(re.findall(r"11(ac|ax|be|a|b|g|n)", proto))
+    if gens & {"b", "g"} and not gens & {"a", "ac", "ax", "be"}:
+        return "24ghz"
+    if gens and gens <= {"a", "ac"}:
+        return "5ghz"
+    if gens == {"n"} and number is not None:
+        if 1 <= number <= 14:
+            return "24ghz"
+        if 36 <= number <= 177:
+            return "5ghz"
+    return None
+
+
+def parse_rate(text):
+    """Return ('mcs', n) / ('legacy', mbps) / None."""
+    value = (text or "").strip()
+    match = re.search(r"\bm(\d+)\s*ss\d+", value, re.IGNORECASE) or re.search(
+        r"\bmcs\s*(\d+)", value, re.IGNORECASE
+    )
+    if match:
+        return "mcs", int(match.group(1))
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:mbps)?", value, re.IGNORECASE)
+    if match:
+        return "legacy", float(match.group(1))
+    return None
+
+
+def parse_rf(text, channel):
+    """Utilisation, attached clients, and noise/interference on `channel`."""
+    out = {}
+    blocks = re.split(r"(?m)^\s*Slot ID\s*:", text)
+    return_blocks = blocks[1:] if len(blocks) > 1 else blocks
+    out["slots"] = len(return_blocks)
+    block = "\n".join(return_blocks) if len(return_blocks) == 1 else None
+    if block is None:
+        out["error"] = (
+            "more than one radio slot in the output; cannot tell which one serves the client"
+        )
+        return out
+    util = re.search(r"Channel Utilization\s*:\s*(\d+)\s*%", block, re.IGNORECASE)
+    if util:
+        out["util"] = int(util.group(1))
+    attached = re.search(r"Attached Clients\s*:\s*(\d+)", block, re.IGNORECASE)
+    if attached:
+        out["attached"] = int(attached.group(1))
+    if channel is not None:
+        for line in block.splitlines():
+            noise = re.match(r"^\s*Channel\s+(\d+)\s*:\s*(-?\d+)\s*dBm\s*$", line)
+            if noise and int(noise.group(1)) == channel:
+                out["noise"] = int(noise.group(2))
+            busy = re.match(
+                r"^\s*Channel\s+(\d+)\s*:\s*-?\d+\s*dBm\s*@\s*(\d+)\s*%\s*busy",
+                line,
+                re.IGNORECASE,
+            )
+            if busy and int(busy.group(1)) == channel:
+                out["interference"] = int(busy.group(2))
+    return out
+
+
+def summarise_log(text):
+    lines = [x for x in text.splitlines() if x.strip()]
+    return {
+        "lines": lines,
+        "assoc": sum(
+            1 for x in lines if re.search(r"association received", x, re.IGNORECASE)
+        ),
+        "deletes": sum(1 for x in lines if re.search(r"delete", x, re.IGNORECASE)),
+    }
+
+
+# --------------------------------------------------------------------------
+# Sampling
+# --------------------------------------------------------------------------
+
+SAMPLE_FIELDS = (
+    "state", "client_state", "ap", "bssid", "ssid", "band", "channel", "protocol",
+    "rate", "rssi", "snr", "retries", "sent", "drops", "decrypt", "mic", "util",
+    "noise", "interference", "attached", "username", "ip",
+)  # fmt: skip
+
+
+class CheckStop(Exception):
+    """The run cannot continue; the message says why."""
+
+
+@dataclass
+class Report:
+    mac: str | None
+    host: str
+    relaxed: bool
+    hours: int
+    interval: int
+    session: Session | None = None
+    version: tuple | None = None
+    notes: list = field(default_factory=list)
+    samples: list = field(default_factory=list)
+    log: dict | None = None
+    log_error: str = ""
+    mobility: dict = field(default_factory=dict)
+    users: set = field(default_factory=set)
+    prompt: str = ""
+    started: str = ""
+
+
+def new_sample(index):
+    sample = dict.fromkeys(SAMPLE_FIELDS)
+    sample.update(index=index, time=datetime.now().isoformat(timespec="seconds"))
+    sample.update(present=False, absent="", why={})
+    return sample
+
+
+def take_sample(sess, report, index):
+    mac = report.mac
+    s = new_sample(index)
+    summary = sess.run("show wireless client summary", f"client_summary_s{index}")
+    row = parse_summary_row(summary.output, mac) if summary.ok else None
+    if summary.ok and row is None:
+        s["absent"] = "not_found"
+        return s
+    if not summary.ok:
+        s["why"]["summary"] = summary.error
+    detail = sess.run(cmd_detail(mac), f"client_detail_s{index}")
+    data = parse_detail(detail.output) if detail.ok else {}
+    if detail.ok and data.get("mac") and norm_mac(data["mac"]) != mac:
+        data = {}
+        detail = Result(False, detail.output, "detail was for a different client")
+    if row is None and not data:
+        s["absent"] = "unreadable"
+        s["why"]["detail"] = detail.error or "no recognised fields in the detail output"
+        return s
+    s["present"] = True
+    if not data:
+        s["why"]["detail"] = detail.error or "no recognised fields in the detail output"
+    for key in SAMPLE_FIELDS:
+        if key in data:
+            s[key] = data[key]
+    s["state"] = data.get("pm_state") or (row or {}).get("state")
+    s["ap"] = data.get("ap") or (row or {}).get("ap")
+    if data.get("username"):
+        report.users.add(data["username"])
+    s["band"] = detect_band(data.get("protocol"), data.get("channel"))
+    s["channel"] = first_int(data.get("channel"))
+    if not data:
+        s["why"]["rf"] = "detail unreadable, so band and AP are unknown"
+    elif not s["ap"]:
+        s["why"]["rf"] = "AP name not found"
+    elif not valid_ap_name(s["ap"]):
+        s["why"]["rf"] = "AP name has unusual characters; command not sent"
+    elif s["band"] is None:
+        s["why"]["rf"] = (
+            "band could not be told from Protocol and Channel; RF check skipped"
+        )
+    else:
+        rf = sess.run(cmd_rf(s["band"], s["ap"]), f"auto_rf_s{index}")
+        if not rf.ok:
+            s["why"]["rf"] = rf.error
+        else:
+            parsed = parse_rf(rf.output, s["channel"])
+            if "error" in parsed:
+                s["why"]["rf"] = parsed["error"]
+            for key in ("util", "noise", "interference", "attached"):
+                s[key] = parsed.get(key)
+            if (
+                "error" not in parsed
+                and s["util"] is None
+                and s["interference"] is None
+            ):
+                s["why"]["rf"] = "no recognised lines in the auto-rf output"
+    return s
+
+
+def run_check(ssh, args, report):
+    """Collect everything. Raises CheckStop when the run must not continue."""
+    sess = report.session = Session(ssh)
+    try:
+        report.prompt = ssh.find_prompt()
+    except Exception:  # noqa: BLE001 - the prompt only helps redaction; any failure is fine
+        report.prompt = ""
+    version = sess.run("show version", "show_version")
+    report.version = parse_version(version.output) if version.ok else None
+    verdict, message = crash_gate(report.version)
+    if verdict == "block" and not args.accept_crash_risk:
+        raise CheckStop(message)
+    if verdict == "block":
+        report.notes.append("WARNING: crash risk accepted. " + message)
+    elif verdict == "unchecked":
+        report.notes.append("WARNING: " + message)
+    if report.mac is None:
+        lookup = sess.run(
+            "show wireless device-tracking database ip", "device_tracking_ip"
+        )
+        if not lookup.ok:
+            raise CheckStop(
+                f"Could not read the device-tracking database ({lookup.error})."
+            )
+        macs = parse_ip_lookup(lookup.output, args.ip)
+        if not macs:
+            raise CheckStop(
+                f"No client with address {args.ip} in the device-tracking database. Try --mac."
+            )
+        if len(macs) > 1:
+            raise CheckStop(
+                f"Address {args.ip} maps to several MACs ({', '.join(sorted(macs))}). Use --mac."
+            )
+        report.mac = macs.pop()
+        print(f"Resolved {args.ip} to {report.mac}")
+    for index in range(1, args.repeat + 1):
+        print(f"Sample {index}/{args.repeat}", flush=True)
+        report.samples.append(take_sample(sess, report, index))
+        if index < args.repeat:
+            time.sleep(args.interval)
+    if any(s["present"] for s in report.samples):
+        for key, command in (
+            ("mobility history", cmd_mobility_history(report.mac)),
+            ("stats mobility", cmd_mobility_stats(report.mac)),
+        ):
+            result = sess.run(command, key.replace(" ", "_"))
+            report.mobility[key] = (
+                result.output if result.ok else f"(not available: {result.error})"
+            )
+    result = sess.run(cmd_log(report.mac, args.log_hours), "wireless_log", timeout=600)
+    if result.ok:
+        report.log = summarise_log(result.output)
+    else:
+        report.log_error = result.error
+
+
+# --------------------------------------------------------------------------
+# Analysis
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Analysis:
+    findings: list = field(default_factory=list)  # (title, detail, threshold, next)
+    notes: list = field(default_factory=list)
+    unknown: list = field(default_factory=list)  # (metric key, reason)
+    values: dict = field(default_factory=dict)
+
+    @property
+    def key_unknown(self):
+        return [m for m, _ in self.unknown if m in KEY_METRICS]
+
+
+def counter_pairs(samples):
+    """Per-interval counter deltas. A counter that went down means a reconnect."""
+    if len(samples) == 1:
+        s = samples[0]
+        if not s["present"]:
+            return [], [], True
+        return [{k: s[k] for k in COUNTERS if s[k] is not None}], [], True
+    pairs, resets = [], []
+    for prev, cur in itertools.pairwise(samples):
+        if not (prev["present"] and cur["present"]):
+            continue
+        delta, reset = {}, False
+        for key in COUNTERS:
+            a, b = prev[key], cur[key]
+            if a is None or b is None:
+                continue
+            if b < a:
+                reset = True
+                break
+            delta[key] = b - a
+        if reset:
+            resets.append(cur["index"])
+        else:
+            pairs.append(delta)
+    return pairs, resets, False
+
+
+def analyse(report):
+    limits = Limits(report.relaxed)
+    an = Analysis()
+    samples = report.samples
+    present = [s for s in samples if s["present"]]
+    group = {"rssi": "detail", "snr": "detail", "state": "detail", "rate": "detail",
+             "util": "rf", "interference": "rf", "noise": "rf"}  # fmt: skip
+
+    def values(key):
+        return [s[key] for s in present if s[key] is not None]
+
+    def add_unknown(key, reason=None):
+        if reason is None:
+            if not present:
+                reason = "client not readable on the controller"
+            else:
+                reason = next(
+                    (
+                        s["why"].get(group.get(key, "detail"))
+                        for s in present[::-1]
+                        if s["why"].get(group.get(key, "detail"))
+                    ),
+                    "value not in the output",
+                )
+        an.unknown.append((key, reason))
+
+    def finding(title, detail, key, threshold_key=None, threshold_text=None):
+        thr = threshold_text or (limits.text(threshold_key) if threshold_key else "")
+        an.findings.append((title, detail, thr, NEXT[key]))
+
+    if not present:
+        if any(s["absent"] == "not_found" for s in samples):
+            finding(
+                "Client not on the controller",
+                "not in 'show wireless client summary'",
+                "absent",
+                threshold_text="n/a",
+            )
+        for key in KEY_METRICS:
+            add_unknown(key, "client not found on the controller")
+    if len(samples) > 1:
+        was = False
+        for s in samples:
+            if s["present"]:
+                if was is None:
+                    an.notes.append(f"Client came back at sample {s['index']}.")
+                was = True
+            elif was:
+                finding(
+                    "Client disappeared from the controller",
+                    f"gone at sample {s['index']}",
+                    "dropped",
+                    threshold_text="n/a",
+                )
+                was = None
+        for prev, cur in itertools.pairwise(present):
+            if cur["index"] == prev["index"] + 1 and (
+                (prev["ap"] and cur["ap"] and prev["ap"] != cur["ap"])
+                or (prev["bssid"] and cur["bssid"] and prev["bssid"] != cur["bssid"])
+            ):
+                an.notes.append(
+                    f"Roam between samples {prev['index']} and {cur['index']}: "
+                    f"{prev['ap']} ({prev['bssid']}) -> {cur['ap']} ({cur['bssid']})."
+                )
+    if present:
+        states = values("state")
+        if states:
+            bad = [x for x in states if x.strip().lower() != "run"]
+            an.values["state"] = states[-1]
+            if bad:
+                finding(
+                    "Client not in Run",
+                    f"state {bad[-1]}",
+                    "state",
+                    threshold_text="must be Run",
+                )
+        else:
+            add_unknown("state")
+        for key, name, lim in (
+            ("rssi", "Weak signal", "rssi_warn"),
+            ("snr", "Low SNR", "snr_warn"),
+        ):
+            vals = values(key)
+            if not vals:
+                add_unknown(key)
+                continue
+            an.values[key] = (min(vals), max(vals))
+            if min(vals) < limits.v(lim):
+                word = ""
+                if key == "rssi" and min(vals) < limits.v("rssi_poor"):
+                    word = f" (poor: below {THRESHOLDS['rssi_poor'].strict} dBm, OURS)"
+                finding(
+                    name,
+                    f"{key.upper()} {min(vals)} (highest {max(vals)}){word}",
+                    key,
+                    lim,
+                )
+        for key, name, lim in (("util", "Busy channel", "util_warn"),
+                               ("noise", "High noise", "noise_warn"),
+                               ("interference", "Interference", "interference_warn")):  # fmt: skip
+            vals = values(key)
+            if not vals:
+                add_unknown(key)
+                continue
+            an.values[key] = (min(vals), max(vals))
+            if max(vals) > limits.v(lim):
+                finding(name, f"{METRIC_NAMES[key]} {max(vals)}", key, lim)
+        bands = {s["band"] for s in present if s["band"]}
+        if "24ghz" in bands:
+            an.notes.append("Client is on 2.4 GHz (OURS). " + NEXT["band"])
+        rates = [parse_rate(s["rate"]) for s in present if s["rate"]]
+        rates = [r for r in rates if r]
+        if not rates:
+            add_unknown("rate", "Current Rate missing or not understood")
+        else:
+            poor = [r for r in rates if (r[0] == "mcs" and r[1] <= limits.v("rate_mcs"))
+                    or (r[0] == "legacy" and r[1] <= limits.v("rate_legacy"))]  # fmt: skip
+            if poor:
+                kind, val = poor[-1]
+                shown = f"MCS {val}" if kind == "mcs" else f"{val:g} Mbps"
+                thr = f"MCS <= {limits.v('rate_mcs')} or legacy <= {limits.v('rate_legacy')} Mbps (OURS)"
+                finding("Very low rate", shown, "rate", threshold_text=thr)
+        pairs, resets, cumulative = counter_pairs(samples)
+        span = "since the client associated" if cumulative else "between samples"
+        for idx in resets:
+            an.notes.append(
+                f"A counter went down at sample {idx}: the client reconnected. That interval is not judged."
+            )
+        min_packets = limits.v("min_packets")
+        for key, name, lim in (
+            ("retries", "Many data retries", "retry_pct"),
+            ("drops", "Many Tx drops", "drop_pct"),
+        ):
+            both = [d for d in pairs if key in d and "sent" in d]
+            sent, count = sum(d["sent"] for d in both), sum(d[key] for d in both)
+            if sent < min_packets:
+                add_unknown(
+                    key,
+                    f"only {sent} packets sent {span}; at least {min_packets:g} needed"
+                    if both
+                    else "counters not in the detail output",
+                )
+                continue
+            an.values[key] = f"{100 * count / sent:.1f}%"
+            if count * 100 > limits.v(lim) * sent:
+                finding(
+                    name,
+                    f"{count} of {sent} packets ({100 * count / sent:.1f}%) {span}",
+                    key,
+                    lim,
+                )
+        for key, label in (("decrypt", "Decrypt failures"), ("mic", "MIC failures")):
+            total = sum(d.get(key, 0) for d in pairs)
+            if total > 0:
+                an.notes.append(
+                    f"{label}: {total} {span}. Check the client's key/credentials."
+                )
+    if report.log is None:
+        an.unknown.append(("log", report.log_error or "log not collected"))
+    else:
+        hours = max(report.hours, 1)
+        per_hour = report.log["assoc"] / hours
+        an.values["assoc_per_hour"] = per_hour
+        if per_hour > limits.v("roams_per_hour"):
+            finding(
+                "Many associations in the log",
+                f"{report.log['assoc']} in {hours} h ({per_hour:.1f} per hour)",
+                "roams",
+                "roams_per_hour",
+            )
+        if report.log["deletes"]:
+            finding(
+                "Client delete events in the log",
+                f"{report.log['deletes']} line(s) with 'delete'",
+                "delete",
+                threshold_text="any (OURS)",
+            )
+    return an
+
+
+# --------------------------------------------------------------------------
+# Masking and output
+# --------------------------------------------------------------------------
+
+USER_LINE = re.compile(r"(?i)(\buser(?:name)?\s*[:=]\s*)(\S+)")
+
+
+def edge_pattern(value):
+    return re.compile(
+        r"(?<![A-Za-z0-9_.:-])" + re.escape(value) + r"(?![A-Za-z0-9_:-]|\.[A-Za-z0-9])"
+    )
+
+
+def mask_users(text, users, show):
+    if show:
+        return text
+    for user in sorted(filter(None, users), key=len, reverse=True):
+        text = edge_pattern(user).sub("<user>", text)
+    return USER_LINE.sub(lambda m: m.group(1) + "<user>", text)
+
+
+def safe_cell(value):
+    # Prevent Excel formula evaluation for device-supplied strings.
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return "" if value is None else value
+
+
+CSV_COLUMNS = ["sample", "time", "present", "state", "ap", "bssid", "ssid", "band", "channel", "protocol",
+               "rate", "rssi_dbm", "snr_db", "data_retries", "packets_sent", "tx_drops", "decrypt_failed",
+               "mic_failed", "channel_util_pct", "noise_dbm", "interference_pct", "attached_clients",
+               "username", "ip"]  # fmt: skip
+CSV_SOURCE = dict(zip(CSV_COLUMNS[3:], ("state", "ap", "bssid", "ssid", "band", "channel", "protocol", "rate",
+                                         "rssi", "snr", "retries", "sent", "drops", "decrypt", "mic", "util",
+                                         "noise", "interference", "attached", "username", "ip")))  # fmt: skip
+
+
+def csv_rows(report, show_users):
+    for s in report.samples:
+        row = {
+            "sample": s["index"],
+            "time": s["time"],
+            "present": "yes" if s["present"] else "no",
+        }
+        for column, source in CSV_SOURCE.items():
+            value = s[source]
+            if source == "username" and value and not show_users:
+                value = "<user>"
+            row[column] = safe_cell(value)
+        yield row
+
+
+def render(report, an, args):
+    limits = Limits(report.relaxed)
+    ver = ".".join(map(str, report.version)) if report.version else "unknown"
+    seen = [x for x in report.samples if x["present"]]
+    last = seen[-1] if seen else {}
+    who = "".join(
+        f" {k} {last[v]}"
+        for k, v in (("ip", "ip"), ("user", "username"))
+        if last.get(v)
+    )
+    lines = [
+        f"Wireless client check {report.started}",
+        f"Controller: {report.host}   Software: {ver}",
+        f"Client: {report.mac}{who}   Samples: {len(report.samples)}"
+        + (f" every {report.interval}s" if len(report.samples) > 1 else "")
+        + f"   Log window: {report.hours} h",
+        "Thresholds: "
+        + ("relaxed" if report.relaxed else "strict")
+        + " (tags: CISCO stated by Cisco, UNVERIFIED seen only as a search"
+        + " snippet, OURS our choice)",
+        "",
+    ]
+    if an.findings:
+        lines.append(f"RESULT: {len(an.findings)} FINDING(S)")
+    elif an.key_unknown:
+        lines.append(
+            "RESULT: INCOMPLETE - not all key metrics could be read, so there is no all-clear."
+        )
+    else:
+        lines.append("RESULT: NO PROBLEMS FOUND in the metrics that were read.")
+    for n, (title, detail, threshold, step) in enumerate(an.findings, 1):
+        lines.append(f"{n}. {title}: {detail}.")
+        if threshold:
+            lines.append(f"   Threshold: {threshold}.")
+        lines.append(f"   Next: {step}")
+    if an.notes or report.notes:
+        lines.append("")
+        lines.append("Notes:")
+        lines.extend(f"- {x}" for x in [*report.notes, *an.notes])
+    if an.unknown:
+        lines.append("")
+        lines.append("UNKNOWN (could not be read):")
+        for key, reason in an.unknown:
+            lines.append(
+                f"- {METRIC_NAMES.get(key, key)}{' [key]' if key in KEY_METRICS else ''}: {reason}"
+            )
+    present = [s for s in report.samples if s["present"]]
+    if present:
+        s = present[-1]
+        lines += ["", "Latest sample:"]
+        lines.append(
+            f"  AP {s['ap']}  BSSID {s['bssid']}  SSID {s['ssid']}  band {s['band'] or 'unknown'}  "
+            f"channel {s['channel']}  protocol {s['protocol']}  rate {s['rate']}"
+        )
+        lines.append(
+            f"  RSSI {s['rssi']} dBm  SNR {s['snr']} dB  state {s['state']}  "
+            f"util {s['util']}%  noise {s['noise']} dBm  interference {s['interference']}%"
+        )
+        if len(report.samples) > 1:
+            for key in ("rssi", "snr"):
+                vals = [x[key] for x in present if x[key] is not None]
+                if vals:
+                    lines.append(
+                        f"  {key.upper()} min {min(vals)} max {max(vals)} over {len(vals)} samples"
+                    )
+    lines += ["", "Thresholds in use:"]
+    lines.extend(f"  {t.label}: {limits.text(t.key)}" for t in THRESHOLD_TABLE)
+    if report.mobility:
+        lines += ["", "Mobility (raw text from the controller, first 30 lines each):"]
+        for name, text in report.mobility.items():
+            lines.append(f"[{name}]")
+            lines.extend("  " + x for x in text.splitlines()[:30])
+    return lines
+
+
+# --------------------------------------------------------------------------
+# Capture redaction
+# --------------------------------------------------------------------------
+
+NAME_LABELS = re.compile(
+    r"\bssid\b|network name|wlan (?:profile )?name|\bap name\b|serial number"
+    r"|(?:policy|flex|rf|site|join|wlan|ap) (?:profile|tag)(?: name)?$|^profile name$"
+)
+IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
+IPV6 = re.compile(
+    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])(?:%[\w.-]+)?"
+)
+BARE_MAC = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
+EXTRA_LEARN = (
+    ("ssid", re.compile(r"\bWLAN\s+([^\s,]+),")),
+    (
+        "ap",
+        re.compile(
+            r"\bAP\s+(?:[0-9a-f]{4}\.){2}[0-9a-f]{4},\s*([A-Za-z0-9_.:-]+)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("host", re.compile(r"(?m)^(\S+) uptime is")),
+    ("serial", re.compile(r"(?i)processor board id\s+(\w+)")),
+    ("serial", re.compile(r"(?i)system serial number\s*:?\s*(\w+)")),
+    ("user", re.compile(r"(?i)\buser(?:name)?\s*[:=]\s*(\S+)")),
+    (
+        "host",
+        re.compile(
+            r"(?m)^([A-Za-z][\w.-]{1,62})(?:\([\w-]+\))?[#>](?:\s*show\b.*)?\s*$"
+        ),
+    ),
+)
+KIND_LABEL = {
+    "user": "USER",
+    "ssid": "SSID",
+    "ap": "AP",
+    "host": "HOST",
+    "serial": "SERIAL",
+    "other": "NAME",
+}
+
+
+class Redactor:
+    def __init__(self):
+        self.names = {}  # value -> placeholder
+        self.macs = {}  # 12 hex -> index
+        self.v4 = {}
+        self.v6 = {}
+        self.counts = {}
+
+    def add_name(self, kind, value):
+        value = (value or "").strip()
+        if len(value) < 2 or value.lower() in NO_VALUE or value in self.names:
+            return
+        n = self.counts[kind] = self.counts.get(kind, 0) + 1
+        self.names[value] = f"{KIND_LABEL[kind]}-{n}"
+
+    def learn(self, text):
+        for match in MAC_ANY.finditer(text):
+            self.macs.setdefault(
+                norm_mac(match.group(0)).replace(".", ""), len(self.macs) + 1
+            )
+        for line in text.splitlines():
+            match = LABEL_LINE.match(line)
+            if match:
+                label = " ".join(match.group(1).lower().split())
+                if "username" in label or label == "user name":
+                    self.add_name("user", match.group(2))
+                elif NAME_LABELS.search(label):
+                    kind = (
+                        "ap"
+                        if "ap name" in label
+                        else "serial"
+                        if "serial" in label
+                        else "ssid"
+                        if "ssid" in label or "network" in label
+                        else "other"
+                    )
+                    self.add_name(kind, match.group(2))
+        for kind, pattern in EXTRA_LEARN:
+            for match in pattern.finditer(text):
+                self.add_name(kind, match.group(1))
+
+    def add_known_mac(self, value):
+        digits = (norm_mac(value) or "").replace(".", "")
+        if digits:
+            self.macs.setdefault(digits, len(self.macs) + 1)
+
+    def _mac(self, match):
+        raw = match.group(0)
+        n = self.macs[norm_mac(raw).replace(".", "")]
+        digits = f"0200000{n:05x}"
+        if "." in raw:
+            return f"{digits[0:4]}.{digits[4:8]}.{digits[8:12]}"
+        sep = ":" if ":" in raw else "-"
+        return sep.join(digits[i : i + 2] for i in range(0, 12, 2))
+
+    def _v4(self, match):
+        raw = match.group(0)
+        before = match.string[max(0, match.start() - 8) : match.start()].lower()
+        try:
+            addr = ipaddress.IPv4Address(raw)
+        except ValueError:
+            return raw
+        if before.endswith("version ") or raw.startswith("255.") or int(addr) == 0:
+            return raw
+        n = self.v4.setdefault(raw, len(self.v4) + 1)
+        return f"198.51.100.{n}" if n < 255 else f"203.0.113.{n % 254 + 1}"
+
+    def _v6(self, match):
+        raw = match.group(0)
+        try:
+            addr = ipaddress.IPv6Address(raw.split("%")[0])
+        except ValueError:
+            return raw  # not an address (for example a time such as 10:22:33)
+        if int(addr) == 0:
+            return raw
+        n = self.v6.setdefault(addr.compressed, len(self.v6) + 1)
+        return f"2001:db8:ffff::{n:x}"
+
+    def apply(self, text):
+        for value in sorted(self.names, key=len, reverse=True):
+            text = edge_pattern(value).sub(self.names[value], text)
+        text = MAC_ANY.sub(self._mac, text)
+        known = self.macs
+        text = BARE_MAC.sub(
+            lambda m: (
+                f"0200000{known[m.group(0).lower()]:05x}"
+                if m.group(0).lower() in known
+                else m.group(0)
+            ),
+            text,
+        )
+        text = IPV6.sub(self._v6, text)
+        return IPV4.sub(self._v4, text)
+
+    def leftovers(self, text):
+        return [v for v in self.names if v in text]
+
+
+def write_capture(folder, report, args):
+    """Write redacted raw output. Returns a list of things that could not be identified."""
+    red = Redactor()
+    entries = [(label, cmd, res) for label, cmd, res in report.session.log]
+    for _, cmd, res in entries:
+        red.learn(res.output)
+        red.learn(cmd)
+    for value in (
+        args.host,
+        args.username,
+        report.prompt.strip().rstrip("#>").split("(")[0],
+    ):
+        red.add_name("host" if value != args.username else "user", value)
+    for value in report.users:
+        red.add_name("user", value)
+    for s in report.samples:
+        red.add_name("ap", s["ap"])
+        red.add_name("ssid", s["ssid"])
+    red.add_known_mac(report.mac)
+    raw = folder / "raw"
+    raw.mkdir()
+    leftovers = []
+    for number, (label, cmd, res) in enumerate(entries, 1):
+        status = "" if res.ok else f"# FAILED: {res.error}\n"
+        body = red.apply(f"# {cmd}\n{status}{res.output}")
+        leftovers += red.leftovers(body)
+        (raw / f"{number:02d}_{label}.txt").write_text(
+            body.rstrip("\n") + "\n", encoding="utf-8"
+        )
+    missing = []
+    if not any(s["ssid"] for s in report.samples):
+        missing.append("SSID")
+    if not any(s["ap"] for s in report.samples):
+        missing.append("AP name")
+    if not report.users:
+        missing.append("client username")
+    if leftovers:
+        missing.append("some learned names still appear in the files")
+    return missing
+
+
+def write_outputs(folder, report, an, args, lines):
+    folder.mkdir(parents=True, exist_ok=False)
+    show = args.show_usernames
+    users = set(report.users) | ({args.username} if args.username else set())
+
+    def mask(text):
+        return mask_users(text, users, show)
+
+    (folder / "findings.txt").write_text(
+        mask("\n".join(lines)) + "\n", encoding="utf-8"
+    )
+    with (folder / "samples.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        for row in csv_rows(report, show):
+            writer.writerow(
+                {k: mask(v) if isinstance(v, str) else v for k, v in row.items()}
+            )
+    events = [
+        "Wireless log lines:"
+        if report.log
+        else f"Wireless log not available: {report.log_error}"
+    ]
+    events += (report.log or {}).get("lines", [])
+    for name, text in report.mobility.items():
+        events += ["", f"[{name}]", *text.splitlines()]
+    (folder / "events.txt").write_text(mask("\n".join(events)) + "\n", encoding="utf-8")
+    if args.capture:
+        return write_capture(folder, report, args)
+    return None
+
+
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    target = p.add_mutually_exclusive_group()
+    target.add_argument("--mac", help="Client MAC address (any common format)")
+    target.add_argument(
+        "--ip",
+        help="Client IP address (looked up in the controller's device-tracking table)",
+    )
+    p.add_argument("--host", help="Controller IP or DNS name")
+    p.add_argument("--username", help="SSH login username")
+    p.add_argument(
+        "--repeat", type=int, default=1, help="Number of samples (default 1)"
+    )
+    p.add_argument(
+        "--interval",
+        type=int,
+        default=60,
+        help="Seconds between samples (default 60, minimum 10)",
+    )
+    p.add_argument(
+        "--log-hours",
+        type=int,
+        default=1,
+        help="Hours of wireless log to read (default 1)",
+    )
+    p.add_argument(
+        "--relaxed",
+        action="store_true",
+        help="Use relaxed thresholds (default is strict, for voice/video)",
+    )
+    p.add_argument(
+        "--capture",
+        action="store_true",
+        help="Also save redacted raw command output in raw/",
+    )
+    p.add_argument(
+        "--show-usernames",
+        action="store_true",
+        help="Show client usernames instead of <user>",
+    )
+    p.add_argument(
+        "--accept-crash-risk",
+        action="store_true",
+        help="Run the client detail command even on 17.12.x below 17.12.5",
+    )
+    p.add_argument(
+        "--output",
+        type=Path,
+        default=Path("ts_reports"),
+        help="Report folder (default ts_reports)",
+    )
+    return p
+
+
+def validate(parser, args):
+    if not 1 <= args.repeat <= 1000:
+        parser.error("--repeat must be between 1 and 1000")
+    if args.interval < 10:
+        parser.error("--interval must be at least 10 seconds")
+    if not 1 <= args.log_hours <= 720:
+        parser.error("--log-hours must be between 1 and 720")
+    if args.mac is not None and norm_mac(args.mac) is None:
+        parser.error("--mac is not a valid MAC address")
+    if args.ip is not None:
+        if parse_ip(args.ip) is None:
+            parser.error("--ip is not a valid IP address")
+        args.ip = str(parse_ip(args.ip))
+
+
+def open_session(host, username, password):
+    from netmiko import ConnectHandler  # imported late so --help works without it
+
+    return ConnectHandler(
+        device_type="cisco_ios",
+        host=host,
+        username=username,
+        password=password,
+        fast_cli=False,
+    )
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    validate(parser, args)
+    if args.mac is None and args.ip is None:
+        typed = input("Client MAC or IP address: ").strip()
+        if norm_mac(typed):
+            args.mac = typed
+        elif parse_ip(typed):
+            args.ip = str(parse_ip(typed))
+        else:
+            parser.error("That is not a valid MAC or IP address")
+    mac = norm_mac(args.mac) if args.mac else None
+    args.host = args.host or input("9800 IP or hostname: ").strip()
+    args.username = args.username or input("SSH username: ").strip()
+    password = getpass.getpass("SSH password: ")
+    report = Report(mac, args.host, args.relaxed, args.log_hours, args.interval)
+    report.started = datetime.now().isoformat(timespec="seconds")
+    status = EXIT_OK
+    try:
+        with open_session(args.host, args.username, password) as ssh:
+            run_check(ssh, args, report)
+    except CheckStop as stop:
+        print(f"Stopped: {stop}", file=sys.stderr)
+        return EXIT_FAILED
+    except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - report, keep partial results
+        print(f"Check incomplete: {type(error).__name__}", file=sys.stderr)
+        status = EXIT_FAILED
+        if not report.samples:
+            return status
+    an = analyse(report)
+    lines = render(report, an, args)
+    folder = args.output / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    missing = write_outputs(folder, report, an, args, lines)
+    users = set(report.users) | {args.username}
+    print(mask_users("\n".join(lines), users, args.show_usernames))
+    print("Output:", folder.resolve())
+    if missing is not None:
+        print(
+            "CAPTURE: redaction is best-effort. Read every file in raw/ before you share it."
+        )
+        if missing:
+            print(
+                "Could not identify: "
+                + ", ".join(missing)
+                + ". Check those values by hand."
+            )
+    if status:
+        return status
+    return EXIT_FINDINGS if an.findings or an.key_unknown else EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
