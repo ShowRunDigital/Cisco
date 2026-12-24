@@ -114,6 +114,8 @@ class Verdict(unittest.TestCase):
         second = S(2, rssi=-80, ap="OTHER-AP", bssid="4444.5555.6666")
         _, an, _ = self.run_verdict([first, second])
         self.assertEqual(self.keys(an), ["coverage"])  # a roam alone is not a cause
+        self.assertFalse(any("Roam" in e for e in an.causes[0]["evidence"]))
+        self.assertTrue(any("Roam between" in e for e in an.also))
         _, an, _ = self.run_verdict([first, second], assoc=20)
         self.assertEqual(self.keys(an), ["coverage", "roaming"])
         roaming = an.causes[1]
@@ -319,6 +321,17 @@ class OfflineRoundTrip(OfflineBase):
             encoding="utf-8",
         )
         self.assertEqual(self.offline(copy), 1)
+        self.assertIn("RESULT: INCOMPLETE", self.stdout)
+        self.assertNotIn("NO PROBLEMS", self.stdout)
+
+    def test_samples_requested_in_run_info_is_honoured(self):
+        _, live_dir = self.live()
+        copy = self.copy_of(live_dir)
+        (copy / "raw" / "run_info.txt").write_text(
+            "samples_requested: 3\nsamples_taken: 1\n", encoding="utf-8"
+        )
+        self.assertEqual(self.offline(copy), 1)
+        self.assertIn("Samples: 1 of 3", self.stdout)
         self.assertIn("RESULT: INCOMPLETE", self.stdout)
         self.assertNotIn("NO PROBLEMS", self.stdout)
 
