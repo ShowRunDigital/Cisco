@@ -71,13 +71,16 @@ def detail_text(
     protocol="802.11ac",
     channel="36",
     omit=(),
+    slot=None,
+    mac=MAC,
 ):
     lines = [
-        f"Client MAC Address : {MAC}",
+        f"Client MAC Address : {mac}",
         "Client IPv4 Address : 192.0.2.50",
         "Client IPv6 Address : 2001:db8:1::50",
         f"Client Username : {user}",
         f"AP Name : {ap}",
+        *([f"AP slot : {slot}"] if slot is not None else []),
         "Client State : Associated",
         f"Wireless LAN Network Name (SSID) : {SSID}",
         "WLAN Profile Name : LabProfile",
@@ -110,11 +113,11 @@ def detail_text(
     return "  Client Details\n  " + "\n  ".join(keep) + "\n"
 
 
-def rf_text(channel=36, util=20, noise=-90, busy=3, radio="802.11ac - 5 GHz"):
+def rf_text(channel=36, util=20, noise=-90, busy=3, radio="802.11ac - 5 GHz", slot=1):
     return (
         "###################################################\n"
         f"AP Name                : {AP}\n"
-        "  Slot ID              : 1\n"
+        f"  Slot ID              : {slot}\n"
         f"  Radio Type           : {radio}\n"
         "  Noise Information\n"
         f"    Channel  {channel}        : {noise} dBm\n"
@@ -187,6 +190,8 @@ class FakeSSH:
         for name, pattern in PATTERNS:
             if name in self.responses and re.search(pattern, command):
                 value = self.responses[name]
+                if callable(value):
+                    return value(command)
                 if isinstance(value, BaseException):
                     raise value
                 if isinstance(value, list):
@@ -223,7 +228,14 @@ class Base(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.out = Path(self._tmp.name) / "ts_reports"
 
-    def run_main(self, responses=None, extra=(), target=("--mac", MAC), fake=None):
+    def run_main(
+        self,
+        responses=None,
+        extra=(),
+        target=("--mac", MAC),
+        fake=None,
+        sleep_effect=None,
+    ):
         fake = fake or FakeSSH(responses if responses is not None else controller())
         argv = [
             *target,
@@ -239,7 +251,7 @@ class Base(unittest.TestCase):
         with (
             mock.patch.object(wcc, "open_session", return_value=fake) as opener,
             mock.patch.object(wcc.getpass, "getpass", return_value=PASSWORD),
-            mock.patch.object(wcc.time, "sleep") as sleeper,
+            mock.patch.object(wcc.time, "sleep", side_effect=sleep_effect) as sleeper,
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -394,6 +406,9 @@ class Parsers(unittest.TestCase):
             wcc.parse_version("Cisco IOS XE Software, Version 17.12.5"), (17, 12, 5)
         )
         self.assertEqual(wcc.parse_version("Version 17.9.4a, RELEASE"), (17, 9, 4))
+        self.assertEqual(
+            wcc.parse_version("Cisco IOS XE Software, Version 17.12"), (17, 12, None)
+        )
         self.assertIsNone(wcc.parse_version("nothing here"))
         self.assertIsNone(wcc.parse_version(""))
 
@@ -404,7 +419,9 @@ class Parsers(unittest.TestCase):
         self.assertEqual(wcc.crash_gate((17, 12, 10))[0], "ok")
         self.assertEqual(wcc.crash_gate((17, 9, 4))[0], "unchecked")
         self.assertEqual(wcc.crash_gate((17, 13, 1))[0], "unchecked")
-        self.assertEqual(wcc.crash_gate(None)[0], "unchecked")
+        self.assertEqual(wcc.crash_gate(None)[0], "block")
+        self.assertEqual(wcc.crash_gate((17, 12, None))[0], "block")
+        self.assertEqual(wcc.crash_gate((17, 9, None))[0], "unchecked")
         self.assertNotIn("affected", wcc.crash_gate((17, 9, 4))[1])
 
     def test_detail_first_occurrence_wins_and_spacing_is_tolerated(self):
@@ -538,19 +555,35 @@ class GateAndLookup(Base):
         self.assertEqual(len(self.detail_sent()), 1)
         self.assertIn("crash risk accepted", self.stdout)
 
-    def test_other_train_or_unreadable_version_warns(self):
+    def test_other_train_warns_and_continues(self):
         self.run_main(controller(version=version_text("17.9.4")))
         self.assertEqual(len(self.detail_sent()), 1)
         self.assertIn("fix was not checked", self.stdout)
-        self.out = self.out.parent / "second"
-        self.run_main(controller(version="garbage\n"))
-        self.assertEqual(len(self.detail_sent()), 1)
-        self.assertIn("fix was not checked", self.stdout)
 
-    def test_failed_version_command_warns_and_continues(self):
-        responses = controller(version=RuntimeError("boom"))
-        self.assertEqual(self.run_main(responses), 0)
-        self.assertIn("fix was not checked", self.stdout)
+    def test_unreadable_version_fails_closed(self):
+        for name, version in (
+            ("garbage", "garbage\n"),
+            ("empty", ""),
+            ("nopatch", "Cisco IOS XE Software, Version 17.12\n"),
+            ("raises", RuntimeError("boom")),
+            ("rejected", "% Invalid input detected at '^' marker.\n"),
+        ):
+            self.out = self.out.parent / f"o_{name}"
+            code = self.run_main(controller(version=version))
+            self.assertEqual(code, 1, name)
+            self.assertEqual(self.detail_sent(), [], name)
+            self.assertIn("--accept-crash-risk", self.stderr)
+            self.assertFalse(self.out.exists())
+
+    def test_unreadable_version_runs_with_the_flag(self):
+        for name, version in (("garbage", "garbage\n"), ("raises", RuntimeError("x"))):
+            self.out = self.out.parent / f"o_{name}"
+            code = self.run_main(
+                controller(version=version), extra=("--accept-crash-risk",)
+            )
+            self.assertEqual(code, 0, name)
+            self.assertEqual(len(self.detail_sent()), 1)
+            self.assertIn("crash risk accepted", self.stdout)
 
     def test_ip_lookup_one_mac(self):
         code = self.run_main(target=("--ip", "192.0.2.50"))
@@ -1150,6 +1183,315 @@ class CommandLine(Base):
     def test_gitignore_lists_ts_reports(self):
         text = (HERE.parents[1] / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("ts_reports/", text.splitlines())
+
+
+# ------------------------------------------------------------------ round 2
+
+
+class ApNamesLikeForbiddenWords(Base):
+    def test_ap_named_like_a_forbidden_word_still_runs(self):
+        for name in ("Internal", "no", "clear", "copy", "Reload", "write"):
+            self.out = self.out.parent / f"o_{name}"
+            responses = controller(
+                detail=detail_text(ap=name), summary=summary_text(ap=name)
+            )
+            self.assertEqual(self.run_main(responses), 0, name)
+            self.assertIn(f"show ap auto-rf dot11 5ghz {name}", self.fake.sent)
+
+    def test_template_words_are_still_refused(self):
+        with self.assertRaises(ValueError):
+            wcc.check_command("show ap auto-rf dot11 5ghz x redirect flash:y")
+        with self.assertRaises(ValueError):
+            wcc.check_command("show logging internal")
+
+
+class MaskingRound2(Base):
+    def test_case_insensitive_and_domain_forms(self):
+        responses = controller(
+            detail=detail_text(user="CORP\\Alice"),
+            log=log_text(
+                extra=(
+                    "2026/12/24 10:23:10 auth ok for ALICE",
+                    "2026/12/24 10:23:11 auth ok for alice@corp.example",
+                    "2026/12/24 10:23:12 auth ok for CORP\\alice",
+                )
+            ),
+        )
+        self.run_main(responses)
+        for path, text in self.all_text(self.run_dir()).items():
+            self.assertNotIn("alice", text.lower(), path.name)
+        self.assertNotIn("alice", self.stdout.lower())
+        self.assertIn(
+            "<user>", (self.run_dir() / "events.txt").read_text(encoding="utf-8-sig")
+        )
+
+    def test_username_that_is_a_common_word_does_not_corrupt_wording(self):
+        responses = controller(
+            detail=detail_text(user="Run", state="Idle", rssi="-90 dBm")
+        )
+        self.run_main(responses)
+        folder = self.run_dir()
+        for text in (
+            self.stdout,
+            (folder / "findings.txt").read_text(encoding="utf-8"),
+        ):
+            self.assertIn("Client not in Run", text)
+            self.assertIn("must be Run", text)
+            self.assertIn("The client is not in Run.", text)
+            self.assertIn("RESULT: ", text)
+            self.assertIn("Weak signal", text)
+
+    def test_user_line_fallback_masks_unlearned_names(self):
+        responses = controller(
+            log=log_text(
+                extra=("2026/12/24 10:23:20 radius Username: bobby.unknown ok",)
+            )
+        )
+        self.run_main(responses)
+        events = (self.run_dir() / "events.txt").read_text(encoding="utf-8-sig")
+        self.assertNotIn("bobby.unknown", events)
+        self.assertIn("Username: <user>", events)
+        self.assertEqual(
+            wcc.USER_LINE.sub(lambda m: m.group(1) + "<user>", "user=zed"),
+            "user=<user>",
+        )
+
+
+class TransportFailures(Base):
+    def test_ssh_failure_mid_run_ends_sampling_and_is_incomplete(self):
+        for where in ("summary", "detail"):
+            self.out = self.out.parent / f"o_{where}"
+            good = {"summary": summary_text(), "detail": detail_text()}[where]
+            responses = controller(
+                **{where: [good, RuntimeError("socket closed"), good]}
+            )
+            code = self.run_main(responses, extra=("--repeat", "3"))
+            self.assertEqual(code, 1, where)
+            self.assertIn("RESULT: INCOMPLETE", self.stdout)
+            self.assertIn("1 of 3", self.stdout)
+            self.assertNotIn("NO PROBLEMS", self.stdout)
+            self.assertNotIn("disappeared", self.stdout)
+            rows = (
+                (self.run_dir() / "samples.csv")
+                .read_text(encoding="utf-8-sig")
+                .splitlines()
+            )
+            self.assertEqual(len(rows), 2, where)
+            self.assertEqual(self.sleeper.call_count, 1)
+
+    def test_failure_on_the_first_sample_writes_nothing(self):
+        code = self.run_main(controller(summary=RuntimeError("socket closed")))
+        self.assertEqual(code, 1)
+        self.assertFalse(self.out.exists())
+
+    def test_rejected_or_garbled_summary_is_unknown_not_absent(self):
+        for name, bad in (
+            ("rejected", "% Invalid input detected at '^' marker.\n"),
+            ("garbled", "something else entirely\n"),
+            ("empty", ""),
+        ):
+            self.out = self.out.parent / f"o_{name}"
+            responses = controller(summary=[summary_text(), bad], detail=detail_text())
+            code = self.run_main(responses, extra=("--repeat", "2"))
+            self.assertNotIn("disappeared", self.stdout, name)
+            self.assertNotIn("not on the controller", self.stdout, name)
+            self.assertIn(code, (0, 3), name)
+
+    def test_recognisable_empty_summary_is_absent(self):
+        responses = controller(summary=[summary_text(), summary_text(present=False)])
+        self.run_main(responses, extra=("--repeat", "2"))
+        self.assertIn("disappeared", self.stdout)
+
+    def test_ctrl_c_is_incomplete_with_counts(self):
+        code = self.run_main(extra=("--repeat", "3"), sleep_effect=KeyboardInterrupt())
+        self.assertEqual(code, 1)
+        for text in (
+            self.stdout,
+            (self.run_dir() / "findings.txt").read_text(encoding="utf-8"),
+        ):
+            self.assertIn("RESULT: INCOMPLETE", text)
+            self.assertIn("1 of 3", text)
+            self.assertNotIn("NO PROBLEMS", text)
+
+
+class DifferentClient(Base):
+    def test_detail_for_another_client_is_not_used(self):
+        responses = controller(detail=detail_text(mac="dddd.eeee.ffff", rssi="-30 dBm"))
+        self.assertEqual(self.run_main(responses), 3)
+        self.assertIn("different client", self.stdout)
+        self.assertIn("RSSI [key]", self.stdout)
+        self.assertNotIn("-30", self.stdout)
+        self.assertNotIn("NO PROBLEMS", self.stdout)
+
+
+class BandOverrideAndSlot(Base):
+    AMBIGUOUS = {"protocol": "802.11ax", "channel": "36"}  # noqa: RUF012 - read-only fixture
+
+    def rf_by_band(self, matches, slot=1):
+        def respond(command):
+            band = command.split()[4]
+            if band in matches:
+                return rf_text(channel=36, slot=slot)
+            return rf_text(channel=6, radio="802.11n - 2.4 GHz", slot=slot)
+
+        return respond
+
+    def test_manual_band_override(self):
+        responses = controller(detail=detail_text(**self.AMBIGUOUS))
+        self.assertEqual(self.run_main(responses), 3)
+        self.assertFalse([c for c in self.fake.sent if "auto-rf" in c])
+        self.assertEqual(self.run_main(responses, extra=("--band", "5")), 0)
+        self.assertIn("show ap auto-rf dot11 5ghz " + AP, self.fake.sent)
+        for value, word in (("24", "24ghz"), ("6", "6ghz")):
+            self.run_main(responses, extra=("--band", value))
+            self.assertIn(f"show ap auto-rf dot11 {word} {AP}", self.fake.sent)
+
+    def test_bad_band_value_exits_2(self):
+        self.assertEqual(self.run_main(extra=("--band", "7")), 2)
+
+    def test_slot_fallback_accepts_exactly_one_band(self):
+        responses = controller(
+            detail=detail_text(slot=1, **self.AMBIGUOUS), rf=self.rf_by_band({"5ghz"})
+        )
+        self.assertEqual(self.run_main(responses), 0)
+        asked = [c for c in self.fake.sent if "auto-rf" in c]
+        self.assertEqual(len(asked), 3)
+        self.assertIn("5ghz", self.stdout)
+
+    def test_slot_fallback_refuses_two_matching_bands(self):
+        responses = controller(
+            detail=detail_text(slot=1, **self.AMBIGUOUS),
+            rf=self.rf_by_band({"5ghz", "6ghz"}),
+        )
+        self.assertEqual(self.run_main(responses), 3)
+        self.assertIn("band could not be told", self.stdout)
+
+    def test_slot_fallback_refuses_other_slot(self):
+        responses = controller(
+            detail=detail_text(slot=1, **self.AMBIGUOUS),
+            rf=self.rf_by_band({"5ghz"}, slot=0),
+        )
+        self.assertEqual(self.run_main(responses), 3)
+
+    def test_slot_fallback_refuses_when_channel_not_listed(self):
+        responses = controller(
+            detail=detail_text(slot=1, **self.AMBIGUOUS), rf=self.rf_by_band(set())
+        )
+        self.assertEqual(self.run_main(responses), 3)
+
+    def test_no_slot_no_fallback(self):
+        responses = controller(detail=detail_text(**self.AMBIGUOUS))
+        self.run_main(responses)
+        self.assertFalse([c for c in self.fake.sent if "auto-rf" in c])
+
+    def test_slot_picks_block_when_several_slots_are_listed(self):
+        text = rf_text(slot=0, radio="802.11n - 2.4 GHz", channel=6) + rf_text(slot=1)
+        out = wcc.parse_rf(text, 36, slot=1)
+        self.assertEqual(out["util"], 20)
+        self.assertIn("error", wcc.parse_rf(text, 36))
+
+
+class RepeatRound2(Base):
+    def test_counters_judged_across_a_gap(self):
+        summaries = [summary_text(), summary_text(present=False), summary_text()]
+        details = [
+            detail_text(retries=0, sent=1000),
+            detail_text(retries=60, sent=1200),
+        ]
+        code = self.run_main(
+            controller(summary=summaries, detail=details), extra=("--repeat", "3")
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("Many data retries", self.stdout)
+        self.assertIn("60 of 200", self.stdout)
+
+    def test_reason_when_every_interval_was_a_reconnect(self):
+        details = [
+            detail_text(retries=900, sent=1000),
+            detail_text(retries=5, sent=300),
+        ]
+        self.run_main(controller(detail=details), extra=("--repeat", "2"))
+        self.assertIn("Data retry rate: counters went down", self.stdout)
+        self.assertNotIn("not in the detail output", self.stdout)
+
+    def test_reason_when_counters_are_missing(self):
+        responses = controller(detail=detail_text(omit=("Number of Data Retries",)))
+        self.run_main(responses, extra=("--repeat", "2"))
+        self.assertIn("Data retry rate: counters not in the detail output", self.stdout)
+
+    def test_client_absent_at_first_sample_then_appears(self):
+        summaries = [summary_text(present=False), summary_text()]
+        self.run_main(controller(summary=summaries), extra=("--repeat", "2"))
+        self.assertIn("not on the controller at sample 1", self.stdout)
+        self.assertIn("appeared at sample 2", self.stdout)
+
+    def test_no_none_text_in_the_summary(self):
+        responses = controller(
+            rf="% Invalid input detected at '^' marker.\n",
+            detail=detail_text(omit=("Radio Signal Strength", "Signal to Noise")),
+        )
+        self.run_main(responses)
+        text = (self.run_dir() / "findings.txt").read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"None\s*(%|dBm|dB)")
+        self.assertNotIn("None", text)
+
+
+class CaptureRound2(Base):
+    def free_log(self):
+        return (
+            "2026/12/24 10:22:00.100 {wncd_x}: Association received. BSSID 1111.2222.3333,"
+            f" WLAN {SSID}, Slot 1 AP 1111.2222.3330, {AP}\n"
+            f"2026/12/24 10:22:10 name: {AP}: joined; ap {AP.lower()} host {HOSTNAME}.corp.example\n"
+            "2026/12/24 10:22:20 Client roam. Policy Profile : roam\n"
+            "2026/12/24 10:22:30 note SitewordHQ-Building seen\n"
+        )
+
+    def test_names_followed_by_colon_case_and_domain_forms(self):
+        responses = controller(log=self.free_log())
+        self.run_main(responses, extra=("--capture", "--redact", "siteword"))
+        raw = self.run_dir() / "raw"
+        blob = "\n".join(p.read_text(encoding="utf-8") for p in raw.glob("*.txt"))
+        for seed in (AP, "OTHER-AP-02", HOSTNAME, "corp.example", "siteword", SSID):
+            self.assertNotIn(seed.lower(), blob.lower(), seed)
+        log = next(raw.glob("*wireless_log.txt")).read_text(encoding="utf-8")
+        self.assertIn("Policy Profile : roam", log)  # free text is not learned from
+        self.assertIn("Client roam.", log)
+
+    def test_ap_name_learned_from_summary_row_alone(self):
+        responses = controller(
+            detail="% Invalid input detected at '^' marker.\n",
+            log="2026/12/24 10:22:10 joined lab-ap-01 ok\n",
+        )
+        self.run_main(responses, extra=("--capture",))
+        raw = self.run_dir() / "raw"
+        blob = "\n".join(p.read_text(encoding="utf-8") for p in raw.glob("*.txt"))
+        for seed in ("lab-ap-01", "other-ap-02"):
+            self.assertNotIn(seed, blob.lower())
+
+    def test_ap_name_learned_from_auto_rf_command_and_label(self):
+        red = wcc.Redactor()
+        red.learn(f"AP Name : {AP}\n")
+        red.learn("", "show ap auto-rf dot11 5ghz AUTO-RF-AP")
+        out = red.apply(f"x {AP.lower()}: and auto-rf-ap.example y")
+        self.assertNotIn("lab-ap-01", out.lower())
+        self.assertNotIn("auto-rf-ap", out.lower())
+
+    def test_redact_option_validation(self):
+        self.assertEqual(self.run_main(extra=("--redact", "")), 2)
+        self.assertEqual(self.run_main(extra=("--redact", "x")), 2)
+
+    def test_leftover_warning_is_shown(self):
+        responses = controller(
+            log=log_text(extra=(f"2026/12/24 10:23:30 weird_{SSID}_glued",))
+        )
+        self.run_main(responses, extra=("--capture",))
+        self.assertIn("Could not identify", self.stdout)
+        self.assertIn("still appear", self.stdout)
+        self.assertIn("best-effort", self.stdout)
+
+    def test_no_leftover_warning_on_a_clean_capture(self):
+        self.run_main(extra=("--capture",))
+        self.assertNotIn("still appear", self.stdout)
 
 
 if __name__ == "__main__":

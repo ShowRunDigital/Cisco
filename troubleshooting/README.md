@@ -57,10 +57,12 @@ If you give neither `--mac` nor `--ip`, it asks for one. `--help` works without 
 | `--relaxed` | Use the relaxed thresholds (section 5). The default is strict, for a mix of voice, video and data. |
 | `--capture` | Also write redacted raw command output to `raw/` (section 6). |
 | `--show-usernames` | Show client usernames instead of `<user>` in the on-screen summary and the report files. It never unmasks the capture files. |
-| `--accept-crash-risk` | Run the client detail command even on 17.12.x below 17.12.5 (see section 7). |
+| `--accept-crash-risk` | Run the client detail command even on 17.12.x below 17.12.5, or when the version cannot be read (see section 7). |
+| `--band {24,5,6}` | Tell the script which band the client is on (GHz), when it cannot be told from the Protocol and Channel text (section 4). |
+| `--redact TEXT` | Extra word to remove from the capture files. Repeatable. Removed wherever it appears, in any case. |
 | `--output DIR` | Where reports go. Default `ts_reports`. |
 
-Exit codes: `0` everything checked and nothing wrong; `1` the run failed or was stopped (for example the crash gate, or an IP that does not resolve); `2` usage error; `3` findings, or a key metric could not be read.
+Exit codes: `0` everything checked and nothing wrong; `1` the run failed or was stopped (for example the crash gate, an IP that does not resolve, an SSH failure, or Ctrl-C); `2` usage error; `3` findings, or a key metric could not be read.
 
 ## 4. Output and how to read it
 
@@ -82,7 +84,12 @@ Counters (retries, drops, decrypt, MIC) on the controller are cumulative since t
 
 In repeat mode it also reports AP or BSSID changes (roams), a client that disappears from the controller, and the lowest and highest RSSI and SNR.
 
-The band comes from the Protocol and Channel text. If it cannot be told with certainty (for example 802.11ax on channel 36 could be 5 or 6 GHz), the band is `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess.
+The band comes from the Protocol and Channel text. If it cannot be told with certainty (for example 802.11ax on channel 36 could be 5 or 6 GHz), there are two ways out:
+
+- `--band 5` (or `24`, `6`) sets it by hand.
+- If the detail output has an `AP slot` value, the script asks `show ap auto-rf` for each band and accepts a band only if its block has a `Slot ID` equal to that slot **and** lists the client's serving channel, and exactly one band matches. Otherwise the band stays `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess. **The `AP slot` label comes from Cisco's documentation of other client commands and is unverified in the 17.12 client detail output.**
+
+A run that stops early (Ctrl-C, or an SSH failure) keeps the samples already taken, and the summary says `RESULT: INCOMPLETE` with the samples done out of the samples requested. It never says "no problems found". A command that raises (for example the connection drops) ends sampling and the run exits 1; a command the controller rejects only makes its metrics UNKNOWN. A client is reported as gone only when the client summary command worked and its output looks like a client summary.
 
 ## 5. Thresholds
 
@@ -116,19 +123,21 @@ To change a threshold, edit its row in `THRESHOLD_TABLE` and keep its tag honest
 ## 6. Capture and share (to get the parser fixed)
 
 1. Run with `--capture` against the affected client. It writes `raw/NN_<name>.txt`, one file per command.
-2. The files are redacted: usernames, MAC addresses (dotted, colon, dash and bare), IPv4 and IPv6 addresses, SSID, WLAN and policy/flex/tag/profile names, AP names, controller host names and serial numbers. The same real value always gets the same placeholder, so relationships survive (for example the client MAC in the summary and the detail match). Times such as `10:22:33` and versions such as `17.12.05` are left alone.
+2. The files are redacted, with names matched in any case and with a trailing `:` or domain suffix (`name.domain`): usernames, MAC addresses (dotted, colon, dash and bare), IPv4 and IPv6 addresses, SSID, WLAN and policy/flex/tag/profile names, AP names, controller host names and serial numbers. The same real value always gets the same placeholder, so relationships survive (for example the client MAC in the summary and the detail match). Times such as `10:22:33` and versions such as `17.12.05` are left alone.
 3. **Redaction is best-effort.** Values are learned from the output itself. If the run could not identify some of them (for example the detail command failed, so the SSID was never seen), the script says so on screen. Read every file in `raw/` before you share it.
+   Names are learned from labelled lines of the structured commands (detail, summary rows, auto-rf, version), from the AP name in the auto-rf command, and from fixed-shape log lines (`WLAN <name>,` and `AP <mac>, <name>`). They are not learned from free log text. Add anything else site-specific with `--redact TEXT` (repeatable); those words are removed wherever they occur.
 4. `--show-usernames` never affects the capture files.
 5. Share the `raw/` folder, plus which controller version and what looked wrong.
 
 ## 7. Crash gate
 
-Cisco's 17.12 release notes list bug CSCwj85091, "Controller unexpectedly reloads while running the show wireless client mac-address detail command", as resolved in 17.12.5. If `show version` reports 17.12.x below 17.12.5, the script stops (exit 1) before sending the detail command, unless you pass `--accept-crash-risk`. Versions written `17.12.05` are read as 17.12.5. For any other release, or an unreadable version, the script warns that the fix was not checked. It does not claim other releases are affected.
+Cisco's 17.12 release notes list bug CSCwj85091, "Controller unexpectedly reloads while running the show wireless client mac-address detail command", as resolved in 17.12.5. If `show version` reports 17.12.x below 17.12.5, the script stops (exit 1) before sending the detail command, unless you pass `--accept-crash-risk`. The gate fails closed: it also stops if the version cannot be read or parsed, or is 17.12 with no patch number. Versions written `17.12.05` are read as 17.12.5. For a readable release on another train, the script warns that the fix was not checked and continues. It does not claim other releases are affected.
 
 ## 8. Limits and privacy
 
 - The parsers are untested against a real 17.12 controller. The detail field labels come from Cisco's 17.18 guide.
 - No username lookup.
+- Username masking applies to device-sourced text and matches the reported username case-insensitively, including the bare part of `DOMAIN\user` and `user@domain`, plus any `Username:` text in the log. A username the controller never reported may be missed.
 - The client device must be connected for live metrics.
 - Mobility history and mobility statistics are shown raw, not judged.
 - Reports describe a person's device and location. Keep them private. `ts_reports/` is in `.gitignore`.

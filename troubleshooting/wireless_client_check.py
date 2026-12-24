@@ -154,7 +154,7 @@ MAC_INPUT = re.compile(
     re.IGNORECASE,
 )
 AP_NAME = re.compile(r"[A-Za-z0-9_.:-]+")
-BAND_WORD = {"2.4": "24ghz", "5": "5ghz", "6": "6ghz"}
+BAND_WORD = {"2.4": "24ghz", "5": "5ghz", "6": "6ghz", "24": "24ghz"}
 
 
 def norm_mac(value):
@@ -182,13 +182,30 @@ FORBIDDEN_WORDS = {
 }  # fmt: skip
 
 
-def check_command(command):
+class Cmd(str):
+    """A command built from a fixed template and validated values.
+
+    `safe` holds the validated values (MAC, AP name). They are exempt from the
+    forbidden-word check, because an AP may legitimately be named "Internal".
+    """
+
+    safe: tuple = ()
+
+    def __new__(cls, text, safe=()):
+        obj = super().__new__(cls, text)
+        obj.safe = tuple(safe)
+        return obj
+
+
+def check_command(command, safe=()):
     """Refuse anything that is not a plain `show` command. Raises ValueError."""
+    safe = set(safe) | set(getattr(command, "safe", ()))
     if not isinstance(command, str) or not re.fullmatch(
         r"show [A-Za-z0-9_.: -]+", command
     ):
         raise ValueError("Refused a command that is not a plain show command")
-    if FORBIDDEN_WORDS & {w.lower() for w in command.split()[1:]}:
+    words = {w.lower() for w in command.split()[1:] if w not in safe}
+    if FORBIDDEN_WORDS & words:
         raise ValueError("Refused a command containing a forbidden word")
     return command
 
@@ -201,33 +218,40 @@ def need_mac(mac):
 
 
 def cmd_detail(mac):
-    return check_command(f"show wireless client mac-address {need_mac(mac)} detail")
+    mac = need_mac(mac)
+    return check_command(Cmd(f"show wireless client mac-address {mac} detail", (mac,)))
 
 
 def cmd_mobility_history(mac):
+    mac = need_mac(mac)
     return check_command(
-        f"show wireless client mac-address {need_mac(mac)} mobility history"
+        Cmd(f"show wireless client mac-address {mac} mobility history", (mac,))
     )
 
 
 def cmd_mobility_stats(mac):
+    mac = need_mac(mac)
     return check_command(
-        f"show wireless client mac-address {need_mac(mac)} stats mobility"
+        Cmd(f"show wireless client mac-address {mac} stats mobility", (mac,))
     )
 
 
 def cmd_log(mac, hours):
     if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= 720:
         raise ValueError("Invalid hours")
+    mac = need_mac(mac)
     return check_command(
-        f"show logging profile wireless start last {hours} hours filter mac {need_mac(mac)}"
+        Cmd(
+            f"show logging profile wireless start last {hours} hours filter mac {mac}",
+            (mac,),
+        )
     )
 
 
 def cmd_rf(band, ap):
     if band not in BAND_WORD.values() or not valid_ap_name(ap):
         raise ValueError("Invalid band or AP name")
-    return check_command(f"show ap auto-rf dot11 {band} {ap}")
+    return check_command(Cmd(f"show ap auto-rf dot11 {band} {ap}", (ap,)))
 
 
 # --------------------------------------------------------------------------
@@ -246,6 +270,7 @@ class Result:
     ok: bool
     output: str = ""
     error: str = ""
+    transport: bool = False  # the command raised: the connection may be gone
 
 
 class Session:
@@ -259,7 +284,7 @@ class Session:
         try:
             output = self.ssh.send_command(command, read_timeout=timeout)
         except Exception as error:  # noqa: BLE001 - a failed command must not end the run
-            result = Result(False, "", f"{type(error).__name__}")
+            result = Result(False, "", f"{type(error).__name__}", transport=True)
         else:
             output = output if isinstance(output, str) else ""
             if REJECTED.search(output):
@@ -276,7 +301,7 @@ class Session:
 
 
 def parse_version(text):
-    """Return (major, minor, patch) from `show version` text, or None."""
+    """Return (major, minor, patch) from `show version` text; patch may be None."""
     for pattern in (
         r"IOS[ -]XE Software,?\s+(?:\([^)]*\),?\s*)?(?:[^,\n]*,\s*)?Version\s+(\d+)\.(\d+)\.(\d+)",
         r"Version\s+(\d+)\.(\d+)\.(\d+)",
@@ -284,24 +309,34 @@ def parse_version(text):
         match = re.search(pattern, text or "")
         if match:
             return tuple(int(x) for x in match.groups())
+    match = re.search(r"Version\s+(\d+)\.(\d+)(?![\d.])", text or "")
+    if match:
+        return int(match.group(1)), int(match.group(2)), None
     return None
 
 
 def crash_gate(version):
-    """Return ('block' | 'ok' | 'unchecked', message)."""
+    """Return ('block' | 'ok' | 'unchecked', message). Fails closed on 17.12 or unknown."""
+    advice = "Rerun with --accept-crash-risk to accept the risk."
     if version is None:
-        return (
-            "unchecked",
-            "Software version could not be read; the CSCwj85091 fix was not checked.",
+        return "block", (
+            "Software version could not be read, so the CSCwj85091 fix (controller "
+            "reloads on 'show wireless client mac-address <mac> detail', resolved in "
+            f"17.12.5) could not be checked. {advice}"
         )
     major, minor, patch = version
-    shown = f"{major}.{minor}.{patch}"
+    shown = f"{major}.{minor}" + ("" if patch is None else f".{patch}")
     if (major, minor) == (17, 12):
+        if patch is None:
+            return "block", (
+                f"Controller runs {shown} with no patch number, so the CSCwj85091 fix "
+                f"(resolved in 17.12.5) could not be confirmed. {advice}"
+            )
         if patch < 5:
             return "block", (
                 f"Controller runs {shown}. Cisco bug CSCwj85091 (controller reloads on "
                 "'show wireless client mac-address <mac> detail') is listed as resolved in "
-                "17.12.5. Upgrade, or rerun with --accept-crash-risk to accept the risk."
+                f"17.12.5. Upgrade, or {advice[0].lower() + advice[1:]}"
             )
         return "ok", f"Controller runs {shown} (CSCwj85091 resolved in 17.12.5)."
     return (
@@ -318,6 +353,14 @@ def parse_ip_lookup(text, address):
         if any(parse_ip(tok.strip(",;()[]")) == target for tok in line.split()):
             found.update(norm_mac(m.group(0)) for m in MAC_ANY.finditer(line))
     return found
+
+
+def looks_like_summary(text):
+    """True when the text is recognisably `show wireless client summary` output."""
+    return bool(
+        re.search(r"Number of Clients\s*:\s*\d+", text or "", re.IGNORECASE)
+        or re.search(r"MAC Address\s+AP Name", text or "", re.IGNORECASE)
+    )
 
 
 def parse_summary_row(text, mac):
@@ -341,6 +384,7 @@ DETAIL_LABELS = {
     "ip": ("client ipv4 address",),
     "username": ("client username",),
     "ap": ("ap name",),
+    "ap_slot": ("ap slot",),
     "client_state": ("client state",),
     "ssid": ("wireless lan network name (ssid)", "ssid"),
     "bssid": ("bssid",),
@@ -356,7 +400,7 @@ DETAIL_LABELS = {
     "decrypt": ("number of decrypt failed packets",),
     "mic": ("number of mic failed packets",),
 }
-INT_FIELDS = ("rssi", "snr", "retries", "sent", "drops", "decrypt", "mic")
+INT_FIELDS = ("ap_slot", "rssi", "snr", "retries", "sent", "drops", "decrypt", "mic")
 COUNTERS = ("retries", "sent", "drops", "decrypt", "mic")
 LABEL_LINE = re.compile(r"^\s*([^:]{2,80}?)\s*:\s*(\S.*?)\s*$")
 NO_VALUE = {"", "n/a", "na", "none", "unknown", "-", "<none>", "(none)"}
@@ -424,18 +468,26 @@ def parse_rate(text):
     return None
 
 
-def parse_rf(text, channel):
-    """Utilisation, attached clients, and noise/interference on `channel`."""
+def parse_rf(text, channel, slot=None, require_slot=False):
+    """Utilisation, attached clients, and noise/interference on `channel`.
+
+    With several radio slots in the output, `slot` picks the block whose
+    Slot ID matches; without it the slot cannot be told and nothing is read.
+    """
     out = {}
-    blocks = re.split(r"(?m)^\s*Slot ID\s*:", text)
-    return_blocks = blocks[1:] if len(blocks) > 1 else blocks
-    out["slots"] = len(return_blocks)
-    block = "\n".join(return_blocks) if len(return_blocks) == 1 else None
-    if block is None:
+    parts = re.split(r"(?m)^\s*Slot ID\s*:\s*", text)
+    blocks = parts[1:] if len(parts) > 1 else parts
+    out["slots"] = len(blocks)
+    if slot is not None and len(parts) > 1 and (require_slot or len(blocks) > 1):
+        blocks = [b for b in blocks if first_int(b.split("\n", 1)[0]) == slot]
+    if len(blocks) != 1:
         out["error"] = (
             "more than one radio slot in the output; cannot tell which one serves the client"
+            if slot is None
+            else f"no single radio block with Slot ID {slot} in the output"
         )
         return out
+    block = blocks[0]
     util = re.search(r"Channel Utilization\s*:\s*(\d+)\s*%", block, re.IGNORECASE)
     if util:
         out["util"] = int(util.group(1))
@@ -473,10 +525,14 @@ def summarise_log(text):
 # --------------------------------------------------------------------------
 
 SAMPLE_FIELDS = (
-    "state", "client_state", "ap", "bssid", "ssid", "band", "channel", "protocol",
+    "state", "client_state", "ap", "ap_slot", "bssid", "ssid", "band", "channel", "protocol",
     "rate", "rssi", "snr", "retries", "sent", "drops", "decrypt", "mic", "util",
     "noise", "interference", "attached", "username", "ip",
 )  # fmt: skip
+
+
+class TransportFailure(Exception):
+    """A command raised, so the SSH connection may be gone. Sampling ends."""
 
 
 class CheckStop(Exception):
@@ -500,6 +556,15 @@ class Report:
     users: set = field(default_factory=set)
     prompt: str = ""
     started: str = ""
+    requested: int = 1
+    incomplete: str = ""  # why sampling stopped early, if it did
+    band: str | None = None  # manual --band override
+    login: str = ""
+    show_users: bool = False
+
+    def m(self, value):
+        """Mask usernames in device-sourced text (never in the script's own words)."""
+        return mask_text(str(value), self.users | {self.login}, self.show_users)
 
 
 def new_sample(index):
@@ -509,17 +574,47 @@ def new_sample(index):
     return sample
 
 
+def need(sess, command, label, **kwargs):
+    """Run a command; a command that raises ends sampling (transport failure)."""
+    result = sess.run(command, label, **kwargs)
+    if result.transport:
+        raise TransportFailure(f"{label} failed ({result.error})")
+    return result
+
+
+def slot_fallback(sess, s, index):
+    """Find the band by asking each band's auto-rf for the client's AP slot.
+
+    Accepts a band only if exactly one block has Slot ID == the client's AP slot
+    and lists the client's serving channel. Returns (band, parsed) or (None, None).
+    """
+    found = []
+    for word in ("24ghz", "5ghz", "6ghz"):
+        rf = need(sess, cmd_rf(word, s["ap"]), f"auto_rf_{word}_s{index}")
+        if rf.ok:
+            parsed = parse_rf(
+                rf.output, s["channel"], slot=s["ap_slot"], require_slot=True
+            )
+            if "error" not in parsed and (
+                "noise" in parsed or "interference" in parsed
+            ):
+                found.append((word, parsed))
+    return found[0] if len(found) == 1 else (None, None)
+
+
 def take_sample(sess, report, index):
     mac = report.mac
     s = new_sample(index)
-    summary = sess.run("show wireless client summary", f"client_summary_s{index}")
+    summary = need(sess, "show wireless client summary", f"client_summary_s{index}")
     row = parse_summary_row(summary.output, mac) if summary.ok else None
-    if summary.ok and row is None:
+    if summary.ok and row is None and looks_like_summary(summary.output):
         s["absent"] = "not_found"
         return s
     if not summary.ok:
         s["why"]["summary"] = summary.error
-    detail = sess.run(cmd_detail(mac), f"client_detail_s{index}")
+    elif row is None:
+        s["why"]["summary"] = "output was not recognisable as a client summary"
+    detail = need(sess, cmd_detail(mac), f"client_detail_s{index}")
     data = parse_detail(detail.output) if detail.ok else {}
     if detail.ok and data.get("mac") and norm_mac(data["mac"]) != mac:
         data = {}
@@ -538,34 +633,43 @@ def take_sample(sess, report, index):
     s["ap"] = data.get("ap") or (row or {}).get("ap")
     if data.get("username"):
         report.users.add(data["username"])
-    s["band"] = detect_band(data.get("protocol"), data.get("channel"))
+    s["band"] = report.band or detect_band(data.get("protocol"), data.get("channel"))
     s["channel"] = first_int(data.get("channel"))
+    parsed = None
     if not data:
         s["why"]["rf"] = "detail unreadable, so band and AP are unknown"
     elif not s["ap"]:
         s["why"]["rf"] = "AP name not found"
     elif not valid_ap_name(s["ap"]):
         s["why"]["rf"] = "AP name has unusual characters; command not sent"
+    elif s["band"] is None and s["ap_slot"] is not None and s["channel"] is not None:
+        s["band"], parsed = slot_fallback(sess, s, index)
+        if s["band"]:
+            note = "Band came from the AP slot fallback (unverified on 17.12)."
+            if note not in report.notes:
+                report.notes.append(note)
+        else:
+            s["why"]["rf"] = (
+                "band could not be told from Protocol and Channel, and the AP slot "
+                "did not pick exactly one band; RF check skipped (try --band)"
+            )
     elif s["band"] is None:
         s["why"]["rf"] = (
-            "band could not be told from Protocol and Channel; RF check skipped"
+            "band could not be told from Protocol and Channel; RF check skipped (try --band)"
         )
     else:
-        rf = sess.run(cmd_rf(s["band"], s["ap"]), f"auto_rf_s{index}")
+        rf = need(sess, cmd_rf(s["band"], s["ap"]), f"auto_rf_s{index}")
         if not rf.ok:
             s["why"]["rf"] = rf.error
         else:
-            parsed = parse_rf(rf.output, s["channel"])
-            if "error" in parsed:
-                s["why"]["rf"] = parsed["error"]
-            for key in ("util", "noise", "interference", "attached"):
-                s[key] = parsed.get(key)
-            if (
-                "error" not in parsed
-                and s["util"] is None
-                and s["interference"] is None
-            ):
-                s["why"]["rf"] = "no recognised lines in the auto-rf output"
+            parsed = parse_rf(rf.output, s["channel"], slot=s["ap_slot"])
+    if parsed is not None:
+        if "error" in parsed:
+            s["why"]["rf"] = parsed["error"]
+        for key in ("util", "noise", "interference", "attached"):
+            s[key] = parsed.get(key)
+        if "error" not in parsed and s["util"] is None and s["interference"] is None:
+            s["why"]["rf"] = "no recognised lines in the auto-rf output"
     return s
 
 
@@ -604,11 +708,16 @@ def run_check(ssh, args, report):
             )
         report.mac = macs.pop()
         print(f"Resolved {args.ip} to {report.mac}")
-    for index in range(1, args.repeat + 1):
-        print(f"Sample {index}/{args.repeat}", flush=True)
-        report.samples.append(take_sample(sess, report, index))
-        if index < args.repeat:
-            time.sleep(args.interval)
+    report.requested = args.repeat
+    try:
+        for index in range(1, args.repeat + 1):
+            print(f"Sample {index}/{args.repeat}", flush=True)
+            report.samples.append(take_sample(sess, report, index))
+            if index < args.repeat:
+                time.sleep(args.interval)
+    except TransportFailure as failure:
+        report.incomplete = f"connection problem: {failure}"
+        return
     if any(s["present"] for s in report.samples):
         for key, command in (
             ("mobility history", cmd_mobility_history(report.mac)),
@@ -643,16 +752,21 @@ class Analysis:
 
 
 def counter_pairs(samples):
-    """Per-interval counter deltas. A counter that went down means a reconnect."""
-    if len(samples) == 1:
-        s = samples[0]
-        if not s["present"]:
-            return [], [], True
-        return [{k: s[k] for k in COUNTERS if s[k] is not None}], [], True
+    """Counter deltas between consecutive present samples (gaps are bridged).
+
+    A counter that went down means the client reconnected; that interval is
+    skipped. Returns (pairs, reset sample indexes, cumulative?). One present
+    sample is judged on its cumulative counters.
+    """
+    present = [s for s in samples if s["present"]]
+    if len(present) < 2:
+        return (
+            [{k: s[k] for k in COUNTERS if s[k] is not None} for s in present],
+            [],
+            True,
+        )
     pairs, resets = [], []
-    for prev, cur in itertools.pairwise(samples):
-        if not (prev["present"] and cur["present"]):
-            continue
+    for prev, cur in itertools.pairwise(present):
         delta, reset = {}, False
         for key in COUNTERS:
             a, b = prev[key], cur[key]
@@ -710,13 +824,18 @@ def analyse(report):
         for key in KEY_METRICS:
             add_unknown(key, "client not found on the controller")
     if len(samples) > 1:
-        was = False
+        if present and present[0]["index"] > 1 and samples[0]["absent"] == "not_found":
+            an.notes.append(
+                "Client was not on the controller at sample 1; it appeared at "
+                f"sample {present[0]['index']}."
+            )
+        was = False  # False: not seen yet, True: seen, None: gone
         for s in samples:
             if s["present"]:
                 if was is None:
                     an.notes.append(f"Client came back at sample {s['index']}.")
                 was = True
-            elif was:
+            elif s["absent"] == "not_found" and was:
                 finding(
                     "Client disappeared from the controller",
                     f"gone at sample {s['index']}",
@@ -731,7 +850,9 @@ def analyse(report):
             ):
                 an.notes.append(
                     f"Roam between samples {prev['index']} and {cur['index']}: "
-                    f"{prev['ap']} ({prev['bssid']}) -> {cur['ap']} ({cur['bssid']})."
+                    + report.m(
+                        f"{prev['ap']} ({prev['bssid']}) -> {cur['ap']} ({cur['bssid']})."
+                    )
                 )
     if present:
         states = values("state")
@@ -741,7 +862,7 @@ def analyse(report):
             if bad:
                 finding(
                     "Client not in Run",
-                    f"state {bad[-1]}",
+                    f"state {report.m(bad[-1])}",
                     "state",
                     threshold_text="must be Run",
                 )
@@ -805,12 +926,16 @@ def analyse(report):
             both = [d for d in pairs if key in d and "sent" in d]
             sent, count = sum(d["sent"] for d in both), sum(d[key] for d in both)
             if sent < min_packets:
-                add_unknown(
-                    key,
-                    f"only {sent} packets sent {span}; at least {min_packets:g} needed"
-                    if both
-                    else "counters not in the detail output",
-                )
+                if both:
+                    why = f"only {sent} packets sent {span}; at least {min_packets:g} needed"
+                elif resets:
+                    why = (
+                        "counters went down (the client reconnected), so no interval "
+                        "could be judged"
+                    )
+                else:
+                    why = "counters not in the detail output"
+                add_unknown(key, why)
                 continue
             an.values[key] = f"{100 * count / sent:.1f}%"
             if count * 100 > limits.v(lim) * sent:
@@ -862,11 +987,35 @@ def edge_pattern(value):
     )
 
 
-def mask_users(text, users, show):
+def user_variants(user):
+    """The username as given, plus the bare part of DOMAIN\\user and user@domain."""
+    variants = {user}
+    if "\\" in user:
+        variants.add(user.rsplit("\\", 1)[1])
+    if "@" in user:
+        variants.add(user.split("@", 1)[0])
+    return {v for v in variants if v}
+
+
+def mask_text(text, users, show):
+    """Replace usernames with <user>, case-insensitively. For device text only."""
     if show:
         return text
-    for user in sorted(filter(None, users), key=len, reverse=True):
-        text = edge_pattern(user).sub("<user>", text)
+    names = set()
+    for user in filter(None, users):
+        names |= user_variants(user)
+    if names:
+        alternatives = "|".join(
+            re.escape(n) for n in sorted(names, key=len, reverse=True)
+        )
+        text = re.sub(
+            r"(?<![A-Za-z0-9_.:-])(?:"
+            + alternatives
+            + r")(?![A-Za-z0-9_:-]|\.[A-Za-z0-9])",
+            "<user>",
+            text,
+            flags=re.IGNORECASE,
+        )
     return USER_LINE.sub(lambda m: m.group(1) + "<user>", text)
 
 
@@ -901,20 +1050,25 @@ def csv_rows(report, show_users):
         yield row
 
 
+def shown(value, unit=""):
+    """A value for the summary; a missing one reads 'unknown', never 'None'."""
+    return "unknown" if value is None else f"{value}{unit}"
+
+
 def render(report, an, args):
     limits = Limits(report.relaxed)
     ver = ".".join(map(str, report.version)) if report.version else "unknown"
     seen = [x for x in report.samples if x["present"]]
     last = seen[-1] if seen else {}
     who = "".join(
-        f" {k} {last[v]}"
+        f" {k} {report.m(last[v])}"
         for k, v in (("ip", "ip"), ("user", "username"))
         if last.get(v)
     )
     lines = [
         f"Wireless client check {report.started}",
         f"Controller: {report.host}   Software: {ver}",
-        f"Client: {report.mac}{who}   Samples: {len(report.samples)}"
+        f"Client: {report.mac}{who}   Samples: {len(report.samples)} of {report.requested}"
         + (f" every {report.interval}s" if len(report.samples) > 1 else "")
         + f"   Log window: {report.hours} h",
         "Thresholds: "
@@ -923,7 +1077,15 @@ def render(report, an, args):
         + " snippet, OURS our choice)",
         "",
     ]
-    if an.findings:
+    done = len(report.samples)
+    if report.incomplete or done < report.requested:
+        lines.append(
+            f"RESULT: INCOMPLETE - {done} of {report.requested} samples done "
+            f"({report.incomplete or 'stopped early'}). There is no all-clear."
+        )
+        if an.findings:
+            lines.append(f"Findings so far: {len(an.findings)}")
+    elif an.findings:
         lines.append(f"RESULT: {len(an.findings)} FINDING(S)")
     elif an.key_unknown:
         lines.append(
@@ -951,13 +1113,16 @@ def render(report, an, args):
     if present:
         s = present[-1]
         lines += ["", "Latest sample:"]
+        m = report.m
         lines.append(
-            f"  AP {s['ap']}  BSSID {s['bssid']}  SSID {s['ssid']}  band {s['band'] or 'unknown'}  "
-            f"channel {s['channel']}  protocol {s['protocol']}  rate {s['rate']}"
+            f"  AP {m(shown(s['ap']))}  BSSID {m(shown(s['bssid']))}  SSID {m(shown(s['ssid']))}  "
+            f"band {s['band'] or 'unknown'}  channel {shown(s['channel'])}  "
+            f"protocol {m(shown(s['protocol']))}  rate {m(shown(s['rate']))}"
         )
         lines.append(
-            f"  RSSI {s['rssi']} dBm  SNR {s['snr']} dB  state {s['state']}  "
-            f"util {s['util']}%  noise {s['noise']} dBm  interference {s['interference']}%"
+            f"  RSSI {shown(s['rssi'], ' dBm')}  SNR {shown(s['snr'], ' dB')}  "
+            f"state {m(shown(s['state']))}  util {shown(s['util'], '%')}  "
+            f"noise {shown(s['noise'], ' dBm')}  interference {shown(s['interference'], '%')}"
         )
         if len(report.samples) > 1:
             for key in ("rssi", "snr"):
@@ -972,7 +1137,7 @@ def render(report, an, args):
         lines += ["", "Mobility (raw text from the controller, first 30 lines each):"]
         for name, text in report.mobility.items():
             lines.append(f"[{name}]")
-            lines.extend("  " + x for x in text.splitlines()[:30])
+            lines.extend("  " + report.m(x) for x in text.splitlines()[:30])
     return lines
 
 
@@ -989,7 +1154,8 @@ IPV6 = re.compile(
     r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![0-9A-Fa-f:])(?:%[\w.-]+)?"
 )
 BARE_MAC = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
-EXTRA_LEARN = (
+# Patterns that are safe to read even from free log text (fixed shapes).
+LEARN_ANYWHERE = (
     ("ssid", re.compile(r"\bWLAN\s+([^\s,]+),")),
     (
         "ap",
@@ -998,6 +1164,9 @@ EXTRA_LEARN = (
             re.IGNORECASE,
         ),
     ),
+)
+# Patterns for structured command output only (never free log text).
+LEARN_STRUCTURED = (
     ("host", re.compile(r"(?m)^(\S+) uptime is")),
     ("serial", re.compile(r"(?i)processor board id\s+(\w+)")),
     ("serial", re.compile(r"(?i)system serial number\s*:?\s*(\w+)")),
@@ -1008,7 +1177,23 @@ EXTRA_LEARN = (
             r"(?m)^([A-Za-z][\w.-]{1,62})(?:\([\w-]+\))?[#>](?:\s*show\b.*)?\s*$"
         ),
     ),
+    # a client summary row: MAC, AP name, type, id
+    ("ap", re.compile(r"(?m)^\s*(?:" + MAC_ANY.pattern + r")\s+(\S+)\s+\S+\s+\d+\s")),
+    # the AP name inside an auto-rf command
+    ("ap", re.compile(r"auto-rf dot11 \S+ (\S+)")),
 )
+FREE_TEXT_LABELS = ("wireless_log", "mobility_history", "stats_mobility")
+COMMON_WORDS = {
+    "run",
+    "local",
+    "default",
+    "yes",
+    "no",
+    "enabled",
+    "disabled",
+    "wlan",
+    "ap",
+}
 KIND_LABEL = {
     "user": "USER",
     "ssid": "SSID",
@@ -1020,25 +1205,43 @@ KIND_LABEL = {
 
 
 class Redactor:
-    def __init__(self):
-        self.names = {}  # value -> placeholder
+    def __init__(self, words=()):
+        self.names = {}  # lower-case value -> (value, placeholder)
+        self.words = [w for w in words if w]  # --redact: removed wherever they occur
         self.macs = {}  # 12 hex -> index
         self.v4 = {}
         self.v6 = {}
         self.counts = {}
+        self._name_re = None
 
     def add_name(self, kind, value):
         value = (value or "").strip()
-        if len(value) < 2 or value.lower() in NO_VALUE or value in self.names:
+        key = value.lower()
+        if (
+            len(value) < 2
+            or key in NO_VALUE
+            or key in COMMON_WORDS
+            or key in self.names
+        ):
             return
         n = self.counts[kind] = self.counts.get(kind, 0) + 1
-        self.names[value] = f"{KIND_LABEL[kind]}-{n}"
+        self.names[key] = (value, f"{KIND_LABEL[kind]}-{n}")
+        self._name_re = None
 
-    def learn(self, text):
-        for match in MAC_ANY.finditer(text):
-            self.macs.setdefault(
-                norm_mac(match.group(0)).replace(".", ""), len(self.macs) + 1
-            )
+    def learn(self, text, command="", free=False):
+        """Learn sensitive values. `free` text (logs) is only read in fixed shapes."""
+        for source in (text, command):
+            for match in MAC_ANY.finditer(source):
+                self.macs.setdefault(
+                    norm_mac(match.group(0)).replace(".", ""), len(self.macs) + 1
+                )
+        patterns = list(LEARN_ANYWHERE) + ([] if free else list(LEARN_STRUCTURED))
+        for kind, pattern in patterns:
+            for source in (text, command):
+                for match in pattern.finditer(source):
+                    self.add_name(kind, match.group(1))
+        if free:
+            return
         for line in text.splitlines():
             match = LABEL_LINE.match(line)
             if match:
@@ -1056,9 +1259,6 @@ class Redactor:
                         else "other"
                     )
                     self.add_name(kind, match.group(2))
-        for kind, pattern in EXTRA_LEARN:
-            for match in pattern.finditer(text):
-                self.add_name(kind, match.group(1))
 
     def add_known_mac(self, value):
         digits = (norm_mac(value) or "").replace(".", "")
@@ -1097,9 +1297,24 @@ class Redactor:
         n = self.v6.setdefault(addr.compressed, len(self.v6) + 1)
         return f"2001:db8:ffff::{n:x}"
 
+    def _names(self, text):
+        if not self.names:
+            return text
+        if self._name_re is None:
+            ordered = sorted((v for v, _ in self.names.values()), key=len, reverse=True)
+            self._name_re = re.compile(
+                r"(?<![A-Za-z0-9_-])(" + "|".join(re.escape(v) for v in ordered) + r")"
+                r"(?![A-Za-z0-9_-])(?:\.[A-Za-z0-9][A-Za-z0-9-]*)*",
+                re.IGNORECASE,
+            )
+        return self._name_re.sub(lambda m: self.names[m.group(1).lower()][1], text)
+
     def apply(self, text):
-        for value in sorted(self.names, key=len, reverse=True):
-            text = edge_pattern(value).sub(self.names[value], text)
+        for number, word in enumerate(self.words, 1):
+            text = re.sub(
+                re.escape(word), f"REDACTED-{number}", text, flags=re.IGNORECASE
+            )
+        text = self._names(text)
         text = MAC_ANY.sub(self._mac, text)
         known = self.macs
         text = BARE_MAC.sub(
@@ -1114,16 +1329,17 @@ class Redactor:
         return IPV4.sub(self._v4, text)
 
     def leftovers(self, text):
-        return [v for v in self.names if v in text]
+        low = text.lower()
+        found = [v for v, _ in self.names.values() if v.lower() in low]
+        return found + [w for w in self.words if w.lower() in low]
 
 
 def write_capture(folder, report, args):
     """Write redacted raw output. Returns a list of things that could not be identified."""
-    red = Redactor()
+    red = Redactor(args.redact)
     entries = [(label, cmd, res) for label, cmd, res in report.session.log]
-    for _, cmd, res in entries:
-        red.learn(res.output)
-        red.learn(cmd)
+    for label, cmd, res in entries:
+        red.learn(res.output, cmd, free=label.startswith(FREE_TEXT_LABELS))
     for value in (
         args.host,
         args.username,
@@ -1161,14 +1377,9 @@ def write_capture(folder, report, args):
 def write_outputs(folder, report, an, args, lines):
     folder.mkdir(parents=True, exist_ok=False)
     show = args.show_usernames
-    users = set(report.users) | ({args.username} if args.username else set())
+    mask = report.m  # device-sourced text only; `lines` was masked in render()
 
-    def mask(text):
-        return mask_users(text, users, show)
-
-    (folder / "findings.txt").write_text(
-        mask("\n".join(lines)) + "\n", encoding="utf-8"
-    )
+    (folder / "findings.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     with (folder / "samples.csv").open("w", newline="", encoding="utf-8-sig") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS)
         writer.writeheader()
@@ -1243,6 +1454,18 @@ def build_parser():
         help="Run the client detail command even on 17.12.x below 17.12.5",
     )
     p.add_argument(
+        "--band",
+        choices=("24", "5", "6"),
+        help="Client band in GHz, if it cannot be told from the detail output",
+    )
+    p.add_argument(
+        "--redact",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="Extra word to remove from capture files (repeatable)",
+    )
+    p.add_argument(
         "--output",
         type=Path,
         default=Path("ts_reports"),
@@ -1258,6 +1481,8 @@ def validate(parser, args):
         parser.error("--interval must be at least 10 seconds")
     if not 1 <= args.log_hours <= 720:
         parser.error("--log-hours must be between 1 and 720")
+    if any(len(word.strip()) < 2 for word in args.redact):
+        parser.error("--redact needs text of at least 2 characters")
     if args.mac is not None and norm_mac(args.mac) is None:
         parser.error("--mac is not a valid MAC address")
     if args.ip is not None:
@@ -1296,7 +1521,9 @@ def main(argv=None):
     password = getpass.getpass("SSH password: ")
     report = Report(mac, args.host, args.relaxed, args.log_hours, args.interval)
     report.started = datetime.now().isoformat(timespec="seconds")
-    status = EXIT_OK
+    report.login, report.show_users = args.username, args.show_usernames
+    report.requested = args.repeat
+    report.band = BAND_WORD[args.band] if args.band else None
     try:
         with open_session(args.host, args.username, password) as ssh:
             run_check(ssh, args, report)
@@ -1305,15 +1532,15 @@ def main(argv=None):
         return EXIT_FAILED
     except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - report, keep partial results
         print(f"Check incomplete: {type(error).__name__}", file=sys.stderr)
-        status = EXIT_FAILED
-        if not report.samples:
-            return status
+        report.incomplete = f"interrupted ({type(error).__name__})"
+    if report.incomplete and not report.samples:
+        print(f"Stopped: {report.incomplete}", file=sys.stderr)
+        return EXIT_FAILED
     an = analyse(report)
     lines = render(report, an, args)
     folder = args.output / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     missing = write_outputs(folder, report, an, args, lines)
-    users = set(report.users) | {args.username}
-    print(mask_users("\n".join(lines), users, args.show_usernames))
+    print("\n".join(lines))
     print("Output:", folder.resolve())
     if missing is not None:
         print(
@@ -1325,8 +1552,9 @@ def main(argv=None):
                 + ", ".join(missing)
                 + ". Check those values by hand."
             )
-    if status:
-        return status
+    if report.incomplete:
+        print(f"Stopped early: {report.incomplete}", file=sys.stderr)
+        return EXIT_FAILED
     return EXIT_FINDINGS if an.findings or an.key_unknown else EXIT_OK
 
 
