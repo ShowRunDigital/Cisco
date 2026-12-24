@@ -1647,9 +1647,8 @@ class RfSlot(Base):
         # client slot unknown: the one block of the requested band is used
         self.assertEqual(wcc.parse_rf(rf_text(slot=0), 36)["util"], 20)
         no_ids = rf_text().replace("  Slot ID              : 1\n", "")
-        # block slot unknown: used on the normal path, refused by the fallback
-        self.assertEqual(wcc.parse_rf(no_ids, 36, slot=1)["util"], 20)
-        self.assertIn("error", wcc.parse_rf(no_ids, 36, slot=1, require_slot=True))
+        # client slot known, block slot unknown: never used (round 4)
+        self.assertIn("error", wcc.parse_rf(no_ids, 36, slot=1))
 
 
 class BandConflict(Base):

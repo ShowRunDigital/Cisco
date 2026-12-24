@@ -10,7 +10,9 @@ Does:
 
 - Finds the client by MAC, or by IP through the controller's device-tracking table.
 - Takes one snapshot, or several (`--repeat`), and judges signal, SNR, rate, retries, drops, channel load, noise, interference, client state, and the wireless log history (associations and delete events).
+- Names a likely cause above the findings (section 4), with the evidence and one next step.
 - Writes a summary, a CSV and the raw event text, with usernames masked.
+- Re-checks a saved capture offline (`--from-capture`, section 6), with no connection.
 
 Does not:
 
@@ -39,6 +41,7 @@ python troubleshooting/wireless_client_check.py --host 192.0.2.10 --username use
 python troubleshooting/wireless_client_check.py --host host.example --ip 192.0.2.50 --log-hours 4
 python troubleshooting/wireless_client_check.py --host host.example --mac aa:aa:bb:bb:cc:cc --repeat 10 --interval 30
 python troubleshooting/wireless_client_check.py --host host.example --mac aaaa.bbbb.cccc --capture
+python troubleshooting/wireless_client_check.py --from-capture ts_reports/20261224_101500_000000
 ```
 
 If you give neither `--mac` nor `--ip`, it asks for one. `--help` works without Netmiko installed.
@@ -60,6 +63,7 @@ If you give neither `--mac` nor `--ip`, it asks for one. `--help` works without 
 | `--accept-crash-risk` | Run the client detail command even on 17.12.x below 17.12.5, or when the version cannot be read (see section 7). |
 | `--band {24,5,6}` | Tell the script which band the client is on (GHz), when it cannot be told from the Protocol and Channel text (section 4). If the Protocol text clearly names a different band, the script warns, skips the RF check and gives no all-clear. |
 | `--redact TEXT` | Extra word to remove from the capture files. Repeatable. Removed wherever it appears, in any case, in one pass (each word gets its own `REDACTED-n`; one never rewrites another's placeholder). |
+| `--from-capture DIR` | Offline re-check of a saved run: its folder or its `raw/` folder (section 6). No connection, no password prompt, no Netmiko. Cannot be combined with `--mac`, `--ip`, `--host`, `--username`, `--repeat`, `--interval`, `--log-hours`, `--accept-crash-risk`, `--capture` or `--redact` (exit 2, nothing written). `--relaxed`, `--band`, `--show-usernames` and `--output` still work. `--output` must not be inside the capture folder. |
 | `--output DIR` | Where reports go. Default `ts_reports`. |
 
 Exit codes: `0` everything checked and nothing wrong; `1` the run failed or was stopped (for example the crash gate, an IP that does not resolve, an SSH failure, or Ctrl-C); `2` usage error; `3` findings, or a key metric could not be read.
@@ -75,6 +79,7 @@ Each run writes `<output>/<timestamp>/`:
 
 Reading the summary:
 
+- `LIKELY CAUSE`: above the finding list (section 4a).
 - `RESULT: N FINDING(S)`: each finding gives the value seen, the threshold with its source tag, and a short next step.
 - `RESULT: INCOMPLETE`: a key metric (state, RSSI, SNR, channel utilisation, interference) could not be read. There is no all-clear in that case. The `UNKNOWN` list says why for each metric.
 - `RESULT: NO PROBLEMS FOUND in the metrics that were read`: every key metric was read and nothing crossed a threshold. Other metrics may still be listed as UNKNOWN.
@@ -86,12 +91,34 @@ In repeat mode it also reports AP or BSSID changes (roams), a client that disapp
 
 The band comes from the Protocol and Channel text. If it cannot be told with certainty (for example 802.11ax on channel 36 could be 5 or 6 GHz), there are two ways out:
 
-- `--band 5` (or `24`, `6`) sets it by hand. If the Protocol text clearly names another band, the conflict is printed as a warning, the RF check is skipped and the RF metrics are UNKNOWN, so there is no all-clear from the wrong radio.
+- `--band 5` (or `24`, `6`) sets it by hand. If the Protocol text clearly names another band, the conflict is printed as a warning, the RF check is skipped and the RF metrics are UNKNOWN, so there is no all-clear from the wrong radio. With `--repeat`, one conflicting sample is enough: the RF metrics are UNKNOWN for the run, even if other samples read them.
 - If the detail output has an `AP slot` value, the script asks `show ap auto-rf` for each band and accepts a band only if its block has a `Slot ID` equal to that slot **and** lists the client's serving channel, and exactly one band matches. Otherwise the band stays `unknown`, the RF check is skipped, and channel utilisation, noise and interference are UNKNOWN. The script does not guess.
 
-The RF block used is always the client's radio when that can be checked. If the client's `AP slot` and the block's `Slot ID` are both known and differ, the block is not used and the RF metrics are UNKNOWN. If the client's slot is unknown, a single block is used (the command already names the band) and several blocks are refused. If the block has no readable `Slot ID`, it is used on the normal path but refused by the slot fallback. **The `AP slot` label comes from Cisco's documentation of other client commands and is unverified in the 17.12 client detail output.**
+The RF block used is always the client's radio when that can be checked. If the client's `AP slot` and the block's `Slot ID` are both known and differ, the block is not used and the RF metrics are UNKNOWN. If the client's slot is unknown, a single block is used (the command already names the band) and several blocks are refused. If the client's slot is known and a block has a missing or unreadable `Slot ID`, that block is not used either, so the RF metrics are UNKNOWN. A single block is used only when the client's slot is unknown. **The `AP slot` label comes from Cisco's documentation of other client commands and is unverified in the 17.12 client detail output.**
 
 A run that stops early (Ctrl-C, or an SSH failure) keeps the samples already taken, and the summary says `RESULT: INCOMPLETE` with the samples done out of the samples requested. It never says "no problems found". A command that raises (for example the connection drops) ends sampling and the run exits 1; a command the controller rejects only makes its metrics UNKNOWN. A client is reported as gone only when the client summary command worked and its output looks like a client summary.
+
+### 4a. Likely cause (our judgement, OURS)
+
+Above the findings the summary and `findings.txt` give a `LIKELY CAUSE` block. It adds no command and no threshold. It only groups the findings that already exist, and it never names a cause that has no finding behind it. Cisco publishes neither the grouping nor the order, so both are **OURS**.
+
+| Cause | Findings behind it |
+| --- | --- |
+| connection (not connected or not in Run) | client not in Run, client not on the controller |
+| coverage | weak signal (RSSI), low SNR |
+| channel | busy channel, high noise, interference |
+| roaming or disconnects | many associations in the log, delete events, client disappeared |
+| link quality | many data retries, many Tx drops, very low rate |
+
+Ranking rule: root causes before symptoms. The order is connection, coverage, channel, roaming, link quality. The first listed is `MOST LIKELY`, the others are `ALSO`. Link quality ranks last because lost frames and a low rate usually follow from signal or channel; it ranks first only when nothing above it has a finding. The evidence of each cause is the finding values behind it, plus these notes when they apply to it: decrypt or MIC failures (link quality) and roams between samples (roaming). A 2.4 GHz client is shown as an `Also noted` line only. Notes with no cause behind them are listed under `Also noted` and are never a cause.
+
+Other cases:
+
+- No findings but a key metric unknown, or the run stopped early: `LIKELY CAUSE: cannot be determined`, naming what is unknown. There is no all-clear.
+- No findings and every key metric read: `LIKELY CAUSE: none found in the metrics that were read`, plus the metrics that could not be read, if any.
+- Findings but some metric unknown: the causes are listed with a `Not checked (unknown)` line, because another cause may be hidden.
+
+The verdict is one block per run, so it is not a column in `samples.csv`. Exit codes do not depend on it.
 
 ## 5. Thresholds
 
@@ -130,6 +157,24 @@ To change a threshold, edit its row in `THRESHOLD_TABLE` and keep its tag honest
    Names are learned from labelled lines of the structured commands (detail, summary rows, auto-rf, version), from the AP name in the auto-rf command, and from fixed-shape log lines (`WLAN <name>,` and `AP <mac>, <name>`). They are not learned from free log text. **Names in layouts the script does not recognise are not found and stay in `raw/`** (for example `Previous AP: <name>` in mobility text). The script does not guess at controller formats it has not seen; it says so on screen. Add anything else site-specific with `--redact TEXT` (repeatable); those words are removed wherever they occur.
 4. `--show-usernames` never affects the capture files.
 5. Share the `raw/` folder, plus which controller version and what looked wrong.
+6. `raw/run_info.txt` records the number of samples requested and taken, whether the run stopped early, and a manual `--band`. It holds no names.
+7. Label text in the files (the words before ` : ` on a line such as `Client Username : ...`) is never changed by user masking, so a username that equals a label word (for example `Client` or `Number`) cannot alter the labels. Names and `--redact` words are still removed from label text. Only multi-word labels are protected this way.
+
+### Workflow: capture, review, share, re-check
+
+1. **Capture** with `--capture` on a run that shows the problem.
+2. **Review** every file in `raw/` for names the redaction missed. Edit or `--redact` and capture again if needed.
+3. **Share** `raw/` so the parser can be fixed.
+4. **Re-check** with `--from-capture` after a parser fix, on the same files, to see the new result with no controller.
+
+`--from-capture DIR` takes the run folder or its `raw/` folder. It reads `NN_label.txt` files and `run_info.txt` and nothing else (other entries are ignored and counted). The result goes through the same parsers, findings, likely-cause verdict, masking and exit codes as a live run. It prints and writes `OFFLINE RE-CHECK ... captured data may be old`. Things to know:
+
+- The client is identified from the files (the MAC in their command lines, else the detail output). Values are the redactor's placeholders (MACs such as `0200.0000.0001`, `AP-1`, `198.51.100.1`, `USER-1`, `SSID-1`), and they parse. A folder with more than one client is an error.
+- Repeat samples are read from the `_s1`, `_s2` ... labels. `run_info.txt` says how many were requested; if the original run stopped early the re-check is `INCOMPLETE` (exit 1), never an all-clear. An older capture without `run_info.txt` is read with a note saying it cannot show that.
+- The log window comes from the log command in the capture. A manual `--band` is taken from `run_info.txt` unless you give `--band`. Thresholds are strict unless you pass `--relaxed`.
+- A missing, empty, oversized (over 4 MB), symlinked or non-UTF-8 file makes its metrics UNKNOWN with the reason; it is never read as healthy. A folder with no capture files, or two clients, exits 1 with a message.
+- File content is data only: it is never run, never used to build a path, symbolic links are not followed, and the input folder is never modified.
+- Differences from the live run: the times, names (placeholders instead of real names), and the controller and software lines. The metrics, findings, verdict and exit code are the same. The crash gate and the SSH login do not apply.
 
 ## 7. Crash gate
 
@@ -142,7 +187,7 @@ Cisco's 17.12 release notes list bug CSCwj85091, "Controller unexpectedly reload
 - Username masking uses one definition for every output (screen, `findings.txt`, `samples.csv`, `events.txt`, `raw/`): the usernames the controller reports on `Username` lines of the structured commands, plus the SSH login, each with the bare part of `DOMAIN\user` and `user@domain`. They are matched case-insensitively as whole words, and the value after any `user:` or `username=` text is masked too.
 - What is masked: free device text (log lines, mobility text, AP and SSID names, an AP name echoed in a command, and in `raw/` everything except the values below). The username field itself is replaced whole.
 - What is never altered: structured or enumerated values (client state, band, channel, protocol, rate, BSSID, IP, MAC, numbers) and the script's own wording. In `raw/` this means the values of the labelled lines the script parses (state, protocol, channel, rate, counters, RSSI, SNR, slot, radio type, utilisation) and the columns after the AP name in client summary rows. MAC and IP redaction still applies to them.
-- Known trade-offs: a username that is a common word (for example `Run`) or very short is also masked wherever it appears in free text, so a log line such as `state Run` reads `state <user>`. That over-masks free text but never leaks the name and never changes a structured value. A username that appears only inside a structured value is not masked there. A username the controller never reported, in a layout other than `user:`/`username=`, may be missed; use `--redact` for the capture files.
+- Known trade-offs: AP names in an unrecognised layout stay in `raw/` (use `--redact`). In a multi-word `Label : value` line of a structured command the label text is kept as it is, so a username that happened to be written in that label position would stay; a single word before a colon is masked as free text. A username that is a common word (for example `Run`) or very short is also masked wherever it appears in free text, so a log line such as `state Run` reads `state <user>`. That over-masks free text but never leaks the name and never changes a structured value. A username that appears only inside a structured value is not masked there. A username the controller never reported, in a layout other than `user:`/`username=`, may be missed; use `--redact` for the capture files.
 - The client device must be connected for live metrics.
 - Mobility history and mobility statistics are shown raw, not judged.
 - Reports describe a person's device and location. Keep them private. `ts_reports/` is in `.gitignore`.

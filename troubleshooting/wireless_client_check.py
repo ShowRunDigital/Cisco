@@ -1,6 +1,7 @@
 """Read-only wireless client check for a Catalyst 9800 (IOS XE 17.12).
 Python 3.10+ and Netmiko 4.x. Sends only `show` commands.
 Example: python wireless_client_check.py --host 192.0.2.10 --mac aaaa.bbbb.cccc
+Offline: --from-capture DIR re-checks a saved raw/ folder with no connection.
 Exit codes: 0 nothing wrong, 1 run failed, 2 usage error, 3 findings or a key metric unreadable.
 Reports describe a person's device and location. Keep them private.
 """
@@ -10,7 +11,9 @@ import csv
 import getpass
 import ipaddress
 import itertools
+import os
 import re
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -480,13 +483,13 @@ def parse_rate(text):
     return None
 
 
-def parse_rf(text, channel, slot=None, require_slot=False):
+def parse_rf(text, channel, slot=None):
     """Utilisation, attached clients, and noise/interference on `channel`.
 
-    `slot` is the client's AP slot. A block whose Slot ID is known and differs
-    from it is never used. With `slot` unknown, a single block is used (the
-    command already names the band) and several blocks are refused. A block
-    with no readable Slot ID is used only when `require_slot` is False.
+    `slot` is the client's AP slot. With `slot` known, only a block whose Slot ID
+    is readable and equal to it is used: a block with a different, missing or
+    unreadable Slot ID is never used. With `slot` unknown, a single block is
+    used (the command already names the band) and several blocks are refused.
     """
     out = {}
     parts = re.split(r"(?m)^\s*Slot ID\s*:\s*", text)
@@ -497,9 +500,7 @@ def parse_rf(text, channel, slot=None, require_slot=False):
 
         def usable(block):
             block_slot = first_int(block.split("\n", 1)[0]) if has_ids else None
-            if block_slot is None:
-                return not require_slot
-            return block_slot == slot
+            return block_slot is not None and block_slot == slot
 
         blocks = [b for b in blocks if usable(b)]
     if len(blocks) != 1:
@@ -583,6 +584,7 @@ class Report:
     band: str | None = None  # manual --band override
     login: str = ""
     show_users: bool = False
+    offline: str = ""  # set for an offline re-check
 
     def identities(self):
         """The strings that identify a user. The one set every output masks."""
@@ -606,7 +608,7 @@ class Report:
 def new_sample(index):
     sample = dict.fromkeys(SAMPLE_FIELDS)
     sample.update(index=index, time=datetime.now().isoformat(timespec="seconds"))
-    sample.update(present=False, absent="", why={})
+    sample.update(present=False, absent="", why={}, band_conflict=False)
     return sample
 
 
@@ -628,9 +630,7 @@ def slot_fallback(sess, s, index):
     for word in ("24ghz", "5ghz", "6ghz"):
         rf = need(sess, cmd_rf(word, s["ap"]), f"auto_rf_{word}_s{index}")
         if rf.ok:
-            parsed = parse_rf(
-                rf.output, s["channel"], slot=s["ap_slot"], require_slot=True
-            )
+            parsed = parse_rf(rf.output, s["channel"], slot=s["ap_slot"])
             if "error" not in parsed and (
                 "noise" in parsed or "interference" in parsed
             ):
@@ -672,6 +672,7 @@ def take_sample(sess, report, index):
     detected = detect_band(data.get("protocol"), data.get("channel"))
     conflict = bool(report.band and detected and report.band != detected)
     s["band"] = None if conflict else report.band or detected
+    s["band_conflict"] = conflict
     s["channel"] = first_int(data.get("channel"))
     parsed = None
     if conflict:
@@ -755,13 +756,21 @@ def run_check(ssh, args, report):
             )
         report.mac = macs.pop()
         print(f"Resolved {args.ip} to {report.mac}")
-    report.requested = args.repeat
+    collect(sess, report, args.repeat, args.interval, args.log_hours)
+
+
+def collect(sess, report, repeat, interval, log_hours):
+    """Take the samples, then read mobility and the log. Live and offline share it.
+
+    `log_hours` None means the log window is unknown: the log is not read.
+    """
+    report.requested = repeat
     try:
-        for index in range(1, args.repeat + 1):
-            print(f"Sample {index}/{args.repeat}", flush=True)
+        for index in range(1, repeat + 1):
+            print(f"Sample {index}/{repeat}", flush=True)
             report.samples.append(take_sample(sess, report, index))
-            if index < args.repeat:
-                time.sleep(args.interval)
+            if index < repeat and interval:
+                time.sleep(interval)
     except TransportFailure as failure:
         report.incomplete = f"connection problem: {failure}"
         return
@@ -777,7 +786,10 @@ def run_check(ssh, args, report):
                 if result.ok
                 else ("", f"(not available: {result.error})")
             )
-    result = sess.run(cmd_log(report.mac, args.log_hours), "wireless_log", timeout=600)
+    if log_hours is None:
+        report.log_error = "the log window could not be read from the capture"
+        return
+    result = sess.run(cmd_log(report.mac, log_hours), "wireless_log", timeout=600)
     if result.ok:
         report.log = summarise_log(result.output)
     else:
@@ -795,6 +807,11 @@ class Analysis:
     notes: list = field(default_factory=list)
     unknown: list = field(default_factory=list)  # (metric key, reason)
     values: dict = field(default_factory=dict)
+    finding_keys: list = field(default_factory=list)  # NEXT key of each finding
+    contrib: list = field(default_factory=list)  # (cause key or None, note text)
+    causes: list = field(default_factory=list)  # ranked, see build_verdict
+    also: list = field(default_factory=list)  # notes that belong to no cause
+    cause_state: str = "none"  # found | undetermined | none
 
     @property
     def key_unknown(self):
@@ -833,6 +850,112 @@ def counter_pairs(samples):
     return pairs, resets, False
 
 
+# Likely cause. The grouping and the order are OURS (Cisco publishes neither).
+# Rule: root causes before symptoms. The order is connection, coverage, channel,
+# roaming, link quality. A cause is listed only when a finding backs it.
+CAUSE_ORDER = ("connection", "coverage", "channel", "roaming", "link")
+CAUSES = {
+    "connection": (
+        "Not connected or not in Run",
+        "Get the client into Run first: check authentication and read events.txt.",
+    ),
+    "coverage": (
+        "Coverage (weak signal)",
+        "Test closer to the AP and check AP placement and coverage.",
+    ),
+    "channel": (
+        "Channel (busy, noisy or shared)",
+        "Check how many clients share this AP and the channel plan; look for interference.",
+    ),
+    "roaming": (
+        "Roaming or disconnects",
+        "Check coverage overlap, 802.11k/v/r and the client driver; read events.txt.",
+    ),
+    "link": (
+        "Link quality (lost frames or low rate)",
+        "Check signal and channel first, then the client's Wi-Fi driver.",
+    ),
+}
+FINDING_CAUSE = {
+    "state": "connection", "absent": "connection",
+    "rssi": "coverage", "snr": "coverage",
+    "util": "channel", "noise": "channel", "interference": "channel",
+    "roams": "roaming", "delete": "roaming", "dropped": "roaming",
+    "retries": "link", "drops": "link", "rate": "link",
+}  # fmt: skip
+
+
+def build_verdict(an, report):
+    """Fill an.causes, an.also and an.cause_state from the findings. No new checks."""
+    groups = {}
+    for (title, detail, _, _), key in zip(an.findings, an.finding_keys):
+        groups.setdefault(FINDING_CAUSE[key], []).append(f"{title}: {detail}")
+    an.causes = []
+    for cause in CAUSE_ORDER:
+        if cause in groups:
+            name, step = CAUSES[cause]
+            extra = [text for c, text in an.contrib if c == cause]
+            an.causes.append(
+                {
+                    "key": cause,
+                    "name": name,
+                    "findings": groups[cause],
+                    "evidence": groups[cause] + extra,
+                    "next": step,
+                }
+            )
+    an.also = [text for c, text in an.contrib if c not in groups]
+    stopped = bool(report.incomplete) or len(report.samples) < report.requested
+    if an.causes:
+        an.cause_state = "found"
+    elif stopped or an.key_unknown:
+        an.cause_state = "undetermined"
+    else:
+        an.cause_state = "none"
+
+
+def verdict_lines(an, report):
+    """The likely-cause block. One block, no blank line."""
+    done = len(report.samples)
+    stopped = bool(report.incomplete) or done < report.requested
+
+    def names(keys):
+        return ", ".join(METRIC_NAMES.get(k, k) for k in keys)
+
+    unknown = [k for k, _ in an.unknown]
+    lines = []
+    if an.cause_state == "found":
+        lines.append(
+            "LIKELY CAUSE (ranked by our own rule, OURS; the rule is in the README):"
+        )
+        for n, cause in enumerate(an.causes, 1):
+            tag = "MOST LIKELY" if n == 1 else "ALSO"
+            lines.append(f"{n}. {tag} - {cause['name']}")
+            lines.append("   Evidence: " + "; ".join(cause["evidence"]))
+            lines.append("   Next: " + cause["next"])
+        if stopped:
+            lines.append(f"   Based on the {done} of {report.requested} samples taken.")
+        if unknown:
+            lines.append(
+                f"   Not checked (unknown): {names(unknown)}. Another cause may be hidden."
+            )
+    elif an.cause_state == "undetermined":
+        reasons = []
+        if stopped:
+            reasons.append(
+                f"The run stopped early ({done} of {report.requested} samples)."
+            )
+        if an.key_unknown:
+            reasons.append(f"Key metrics unknown: {names(an.key_unknown)}.")
+        lines.append("LIKELY CAUSE: cannot be determined. " + " ".join(reasons))
+    else:
+        lines.append("LIKELY CAUSE: none found in the metrics that were read.")
+        if unknown:
+            lines.append(f"   Not checked (unknown): {names(unknown)}.")
+    lines.extend(f"   Also noted: {text}" for text in an.also)
+    return lines
+
+
 def analyse(report):
     limits = Limits(report.relaxed)
     an = Analysis()
@@ -862,6 +985,7 @@ def analyse(report):
     def finding(title, detail, key, threshold_key=None, threshold_text=None):
         thr = threshold_text or (limits.text(threshold_key) if threshold_key else "")
         an.findings.append((title, detail, thr, NEXT[key]))
+        an.finding_keys.append(key)
 
     if not present:
         if any(s["absent"] == "not_found" for s in samples):
@@ -899,10 +1023,12 @@ def analyse(report):
                 or (prev["bssid"] and cur["bssid"] and prev["bssid"] != cur["bssid"])
             ):
                 m = report.m  # AP names are free text; BSSIDs are structured
-                an.notes.append(
+                text = (
                     f"Roam between samples {prev['index']} and {cur['index']}: "
                     f"{m(prev['ap'])} ({prev['bssid']}) -> {m(cur['ap'])} ({cur['bssid']})."
                 )
+                an.notes.append(text)
+                an.contrib.append(("roaming", text))
     if present:
         states = values("state")
         if states:
@@ -936,6 +1062,7 @@ def analyse(report):
                     key,
                     lim,
                 )
+        conflicts = [s["index"] for s in present if s.get("band_conflict")]
         for key, name, lim in (("util", "Busy channel", "util_warn"),
                                ("noise", "High noise", "noise_warn"),
                                ("interference", "Interference", "interference_warn")):  # fmt: skip
@@ -946,9 +1073,17 @@ def analyse(report):
             an.values[key] = (min(vals), max(vals))
             if max(vals) > limits.v(lim):
                 finding(name, f"{METRIC_NAMES[key]} {max(vals)}", key, lim)
+            if conflicts:
+                add_unknown(
+                    key,
+                    f"RF check skipped at sample {conflicts[0]} (--band conflicts with "
+                    "the Protocol band), so the RF readings do not cover every sample",
+                )
         bands = {s["band"] for s in present if s["band"]}
         if "24ghz" in bands:
-            an.notes.append("Client is on 2.4 GHz (OURS). " + NEXT["band"])
+            text = "Client is on 2.4 GHz (OURS). " + NEXT["band"]
+            an.notes.append(text)
+            an.contrib.append((None, text))
         rates = [parse_rate(s["rate"]) for s in present if s["rate"]]
         rates = [r for r in rates if r]
         if not rates:
@@ -997,9 +1132,9 @@ def analyse(report):
         for key, label in (("decrypt", "Decrypt failures"), ("mic", "MIC failures")):
             total = sum(d.get(key, 0) for d in pairs)
             if total > 0:
-                an.notes.append(
-                    f"{label}: {total} {span}. Check the client's key/credentials."
-                )
+                text = f"{label}: {total} {span}. Check the client's key/credentials."
+                an.notes.append(text)
+                an.contrib.append(("link", text))
     if report.log is None:
         an.unknown.append(("log", report.log_error or "log not collected"))
     else:
@@ -1020,6 +1155,7 @@ def analyse(report):
                 "delete",
                 threshold_text="any (OURS)",
             )
+    build_verdict(an, report)
     return an
 
 
@@ -1161,11 +1297,20 @@ def render(report, an, args):
     who = (f" ip {last['ip']}" if last.get("ip") else "") + (
         f" user {report.user(last['username'])}" if last.get("username") else ""
     )
-    lines = [
-        f"Wireless client check {report.started}",
+    lines = [f"Wireless client check {report.started}"]
+    if report.offline:
+        lines.append(
+            "OFFLINE RE-CHECK of saved capture files. Nothing was read from the "
+            "controller, captured data may be old, and names are placeholders."
+        )
+    lines += [
         f"Controller: {report.host}   Software: {ver}",
         f"Client: {report.mac}{who}   Samples: {len(report.samples)} of {report.requested}"
-        + (f" every {report.interval}s" if len(report.samples) > 1 else "")
+        + (
+            f" every {report.interval}s"
+            if len(report.samples) > 1 and report.interval
+            else ""
+        )
         + f"   Log window: {report.hours} h",
         "Thresholds: "
         + ("relaxed" if report.relaxed else "strict")
@@ -1189,6 +1334,7 @@ def render(report, an, args):
         )
     else:
         lines.append("RESULT: NO PROBLEMS FOUND in the metrics that were read.")
+    lines.extend(verdict_lines(an, report))
     for n, (title, detail, threshold, step) in enumerate(an.findings, 1):
         lines.append(f"{n}. {title}: {detail}.")
         if threshold:
@@ -1318,6 +1464,21 @@ def structured_start(line):
             return match.start(2)
     match = SUMMARY_ROW.match(line)
     return match.end() if match else None
+
+
+def label_end(line):
+    """Where the value starts on a `Label words : value` line, or None.
+
+    Only multi-word labels count (a single word before a colon may be a name,
+    for example `alice: ...`). Label text is never masked, so a username that
+    equals a label word (Client, Number) cannot change it.
+    """
+    match = LABEL_LINE.match(line)
+    if match and re.fullmatch(
+        r"[A-Za-z][A-Za-z0-9()/_-]*(?: [A-Za-z0-9()/_-]+)+", match.group(1)
+    ):
+        return match.start(2)
+    return None
 
 
 class Redactor:
@@ -1450,11 +1611,12 @@ class Redactor:
                     + alternation(v for v, _ in self.names.values())
                     + r")(?![A-Za-z0-9_-])(?:\.[A-Za-z0-9][A-Za-z0-9-]*)*"
                 )
+            no_users = list(parts)  # for label text: names and --redact words only
             if self.users:
                 parts.append(identity_regex(self.users, "u"))
             self._re = tuple(
                 re.compile("|".join(p), re.IGNORECASE) if p else None
-                for p in (parts, [words] if words else [])
+                for p in (parts, [words] if words else [], no_users)
             )
         return self._re
 
@@ -1487,6 +1649,17 @@ class Redactor:
         lines = []
         for line in text.split("\n"):
             start = structured_start(line) if structured else None
+            if start is None and structured:
+                start = label_end(line)
+                if start is not None:
+                    # Label text is the device's wording: a username equal to a
+                    # label word must not change it. Names and --redact words are
+                    # still removed from it.
+                    label = line[:start]
+                    if self._patterns()[2] is not None:
+                        label = self._patterns()[2].sub(self._sub, label)
+                    lines.append(label + self._free(line[start:]))
+                    continue
             if start is None:
                 lines.append(self._free(line))
                 continue
@@ -1530,6 +1703,15 @@ def write_capture(folder, report, args):
         (raw / f"{number:02d}_{label}.txt").write_text(
             body.rstrip("\n") + "\n", encoding="utf-8"
         )
+    info = [
+        f"samples_requested: {report.requested}",
+        f"samples_taken: {len(report.samples)}",
+    ]
+    if report.incomplete:
+        info.append("incomplete: " + clean_text(report.incomplete))
+    if report.band:
+        info.append(f"band_override: {report.band}")
+    (raw / "run_info.txt").write_text("\n".join(info) + "\n", encoding="utf-8")
     missing = []
     if not any(s["ssid"] for s in report.samples):
         missing.append("SSID")
@@ -1567,6 +1749,232 @@ def write_outputs(folder, report, an, args, lines):
 
 
 # --------------------------------------------------------------------------
+# Offline re-check (--from-capture)
+# --------------------------------------------------------------------------
+# The raw/ files of an earlier --capture run are read back through the same
+# take_sample / analyse / render code as a live run. File content is data: it is
+# never run, never used to build a path, and nothing in the folder is changed.
+
+MAX_CAPTURE_BYTES = 4_000_000  # per file
+MAX_CAPTURE_ENTRIES = 5000
+CAPTURE_FILE = re.compile(r"\d{2,4}_[a-z0-9_]{1,60}\.txt")
+REJECTED_TEXT = "controller rejected the command"
+SAFE_ERROR = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,60}")
+SAMPLE_LABEL = re.compile(r"client_(?:summary|detail)_s(\d+)")
+COMMAND_MAC = re.compile(r"\bmac(?:-address)?\s+(\S+)")
+LOG_HOURS = re.compile(r"\blast\s+(\d{1,3})\s+hours\b")
+MAC_COMMAND_LABELS = (
+    "client_detail_s",
+    "mobility_history",
+    "stats_mobility",
+    "wireless_log",
+)
+
+
+def clean_text(value, limit=80):
+    """Plain printable text only, cut short. For values read from capture files."""
+    return re.sub(r"[^A-Za-z0-9 ():_.,-]", "", str(value))[:limit].strip()
+
+
+def read_capture_file(path):
+    """Return (text, problem). Never follows a symbolic link; size and UTF-8 are checked."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None, "is not a regular file"
+            data = handle.read(MAX_CAPTURE_BYTES + 1)
+    except OSError:
+        return None, "could not be read"
+    if len(data) > MAX_CAPTURE_BYTES:
+        return None, f"is too large (over {MAX_CAPTURE_BYTES} bytes)"
+    if not data.strip():
+        return None, "is empty"
+    try:
+        return data.decode("utf-8"), ""
+    except UnicodeDecodeError:
+        return None, "is not valid UTF-8"
+
+
+def parse_capture_text(text):
+    """Split a raw/ file into (command, Result): `# command`, `# FAILED: error`, output."""
+    lines = text.split("\n")
+    command = lines.pop(0)[2:].strip() if lines and lines[0].startswith("# ") else ""
+    error = None
+    if lines and lines[0].startswith("# FAILED:"):
+        error = lines.pop(0)[len("# FAILED:") :].strip()
+    output = "\n".join(lines)
+    if error is None:
+        if REJECTED.search(output):
+            return command, Result(False, output, REJECTED_TEXT)
+        return command, Result(True, output)
+    if error == REJECTED_TEXT:
+        return command, Result(False, output, REJECTED_TEXT)
+    # any other recorded failure came from a command that raised (transport)
+    name = error if SAFE_ERROR.fullmatch(error) else "error text not understood"
+    return command, Result(False, output, name, transport=True)
+
+
+def parse_run_info(text, notes):
+    info = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key in ("samples_requested", "samples_taken"):
+            if value.isdigit() and int(value) <= 1000:
+                info[key] = int(value)
+            else:
+                notes.append(f"run_info.txt: ignored an unusable value for {key}.")
+        elif key == "incomplete" and clean_text(value):
+            info[key] = clean_text(value)
+        elif key == "band_override":
+            if value in BAND_NAME:
+                info[key] = value
+            else:
+                notes.append("run_info.txt: ignored an unusable band_override.")
+    return info
+
+
+def load_capture(folder):
+    """Return ({label: (command, Result)}, run info dict, notes). Raises CheckStop."""
+    base, notes = Path(folder), []
+    raw = base / "raw"
+    if raw.is_symlink():
+        raise CheckStop(
+            "raw/ is a symbolic link and is not followed. Give the real folder."
+        )
+    if raw.is_dir():
+        base = raw
+    try:
+        with os.scandir(base) as scan:
+            entries = []
+            for entry in scan:
+                entries.append(entry)
+                if len(entries) > MAX_CAPTURE_ENTRIES:
+                    raise CheckStop(
+                        f"more than {MAX_CAPTURE_ENTRIES} entries in the folder"
+                    )
+    except OSError:
+        raise CheckStop("the capture folder could not be listed") from None
+    files, info_text, ignored = {}, None, 0
+    for entry in sorted(entries, key=lambda e: e.name):
+        is_info = entry.name == "run_info.txt"
+        if not (is_info or CAPTURE_FILE.fullmatch(entry.name)):
+            ignored += 1
+            continue
+        if entry.is_symlink():
+            text, problem = None, "is a symbolic link and was not followed"
+        elif not entry.is_file(follow_symlinks=False):
+            ignored += 1
+            continue
+        else:
+            text, problem = read_capture_file(entry.path)
+        if is_info:
+            info_text = text or ""
+            continue
+        label = entry.name[:-4].split("_", 1)[1]
+        if label in files:
+            raise CheckStop(f"two capture files have the label {label}")
+        if text is None:
+            files[label] = ("", Result(False, "", f"capture file {problem}"))
+        else:
+            files[label] = parse_capture_text(text)
+    if not files:
+        raise CheckStop(
+            "no capture files (NN_name.txt) found. Was the run made with --capture?"
+        )
+    if ignored:
+        notes.append(
+            f"Capture folder: ignored {ignored} entries that are not capture files."
+        )
+    info = parse_run_info(info_text, notes) if info_text is not None else {}
+    if info_text is None:
+        notes.append(
+            "The capture has no run_info.txt, so it cannot show whether the original "
+            "run took all its samples."
+        )
+    return files, info, notes
+
+
+def capture_client(files):
+    """The one client MAC the files are about, from their own command lines."""
+    macs = set()
+    for label, (command, _) in files.items():
+        match = COMMAND_MAC.search(command)
+        if label.startswith(MAC_COMMAND_LABELS) and match and norm_mac(match.group(1)):
+            macs.add(norm_mac(match.group(1)))
+    if not macs:
+        for label, (_, result) in files.items():
+            if label.startswith("client_detail_s") and result.ok:
+                macs.add(norm_mac(parse_detail(result.output).get("mac") or ""))
+        macs.discard(None)
+    if not macs:
+        raise CheckStop("the client could not be identified from the capture files")
+    if len(macs) > 1:
+        raise CheckStop("the capture folder holds more than one client")
+    return macs.pop()
+
+
+class ReplaySession(Session):
+    """Answers from the capture files by label. There is no connection to send on."""
+
+    def __init__(self, files, mask):
+        super().__init__(None, mask)
+        self.files = files
+
+    def run(self, command, label, timeout=120):
+        check_command(command)
+        result = self.files.get(label, ("", None))[1]
+        if result is None:
+            result = Result(False, "", "not in the capture folder")
+        self.log.append((label, command, result))
+        return result
+
+
+def replay_check(folder, args):
+    """Build a Report from a capture folder. Raises CheckStop."""
+    files, info, notes = load_capture(folder)
+    indexes = [int(m.group(1)) for k in files if (m := SAMPLE_LABEL.fullmatch(k))]
+    if not indexes:
+        raise CheckStop("the capture has no client_summary or client_detail files")
+    taken = max(indexes)
+    if taken > 1000:
+        raise CheckStop("the capture claims more than 1000 samples")
+    mac = capture_client(files)
+    log = LOG_HOURS.search(files.get("wireless_log", ("", None))[0])
+    hours = int(log.group(1)) if log and 1 <= int(log.group(1)) <= 720 else None
+    report = Report(mac, "(offline capture)", args.relaxed, hours or 1, 0)
+    report.started = datetime.now().isoformat(timespec="seconds")
+    report.show_users, report.offline = args.show_usernames, str(folder)
+    report.notes.extend(notes)
+    band = BAND_WORD[args.band] if args.band else info.get("band_override")
+    report.band = band
+    report.session = sess = ReplaySession(files, report.m)
+    version = files.get("show_version", ("", None))[1]
+    report.version = parse_version(version.output) if version and version.ok else None
+    try:
+        collect(sess, report, taken, 0, hours)
+    except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - keep partial results
+        report.incomplete = f"interrupted ({type(error).__name__})"
+    report.requested = max(info.get("samples_requested", taken), taken)
+    if not report.incomplete and info.get("incomplete"):
+        report.incomplete = "the original run stopped: " + info["incomplete"]
+    elif not report.incomplete and report.requested > len(report.samples):
+        report.incomplete = "the original run took fewer samples than requested"
+    return report
+
+
+def offline_main(args):
+    try:
+        report = replay_check(args.from_capture, args)
+    except CheckStop as stop:
+        print(f"Stopped: {stop}", file=sys.stderr)
+        return EXIT_FAILED
+    return publish(report, args)
+
+
+# --------------------------------------------------------------------------
 # Command line
 # --------------------------------------------------------------------------
 
@@ -1584,19 +1992,27 @@ def build_parser():
     p.add_argument("--host", help="Controller IP or DNS name")
     p.add_argument("--username", help="SSH login username")
     p.add_argument(
-        "--repeat", type=int, default=1, help="Number of samples (default 1)"
+        "--repeat", type=int, default=None, help="Number of samples (default 1)"
     )
     p.add_argument(
         "--interval",
         type=int,
-        default=60,
+        default=None,
         help="Seconds between samples (default 60, minimum 10)",
     )
     p.add_argument(
         "--log-hours",
         type=int,
-        default=1,
+        default=None,
         help="Hours of wireless log to read (default 1)",
+    )
+    p.add_argument(
+        "--from-capture",
+        type=Path,
+        metavar="DIR",
+        help="Offline re-check of a saved run (its folder or its raw/ folder). "
+        "No connection; cannot be combined with --mac, --ip, --host, --username, "
+        "--repeat, --interval, --log-hours, --accept-crash-risk, --capture or --redact",
     )
     p.add_argument(
         "--relaxed",
@@ -1640,6 +2056,12 @@ def build_parser():
 
 
 def validate(parser, args):
+    if args.from_capture is not None:
+        validate_offline(parser, args)
+        return
+    args.repeat = 1 if args.repeat is None else args.repeat
+    args.interval = 60 if args.interval is None else args.interval
+    args.log_hours = 1 if args.log_hours is None else args.log_hours
     if not 1 <= args.repeat <= 1000:
         parser.error("--repeat must be between 1 and 1000")
     if args.interval < 10:
@@ -1656,6 +2078,37 @@ def validate(parser, args):
         args.ip = str(parse_ip(args.ip))
 
 
+def validate_offline(parser, args):
+    given = [
+        name
+        for name, used in (
+            ("--mac", args.mac is not None),
+            ("--ip", args.ip is not None),
+            ("--host", args.host is not None),
+            ("--username", args.username is not None),
+            ("--repeat", args.repeat is not None),
+            ("--interval", args.interval is not None),
+            ("--log-hours", args.log_hours is not None),
+            ("--accept-crash-risk", args.accept_crash_risk),
+            ("--capture", args.capture),
+            ("--redact", bool(args.redact)),
+        )
+        if used
+    ]
+    if given:
+        parser.error(
+            "--from-capture makes no connection and cannot be combined with "
+            + ", ".join(given)
+        )
+    source = args.from_capture
+    if not source.is_dir():
+        parser.error("--from-capture must be an existing folder")
+    out, src = args.output.resolve(), source.resolve()
+    bases = {src, src.parent if src.name == "raw" else src}
+    if any(out == b or b in out.parents for b in bases):
+        parser.error("--output must not be inside the capture folder")
+
+
 def open_session(host, username, password):
     from netmiko import ConnectHandler  # imported late so --help works without it
 
@@ -1668,10 +2121,46 @@ def open_session(host, username, password):
     )
 
 
+def publish(report, args):
+    """Analyse, write and print. Shared by the live run and the offline re-check."""
+    if report.incomplete and not report.samples:
+        print(f"Stopped: {report.incomplete}", file=sys.stderr)
+        return EXIT_FAILED
+    for label, _, result in report.session.log if report.session else ():
+        if not label.startswith(FREE_TEXT_LABELS):  # same rule as the capture
+            report.users |= {u for u in users_in_text(result.output) if u != "<user>"}
+    an = analyse(report)
+    lines = render(report, an, args)
+    folder = args.output / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    missing = write_outputs(folder, report, an, args, lines)
+    print("\n".join(lines))
+    print("Output:", folder.resolve())
+    if missing is not None:
+        print(
+            "CAPTURE: redaction is best-effort. Read every file in raw/ before you share it."
+        )
+        print(
+            "Names in layouts the script does not recognise (for example an AP name "
+            "in mobility text) are not found. Add them with --redact TEXT."
+        )
+        if missing:
+            print(
+                "Could not identify: "
+                + ", ".join(missing)
+                + ". Check those values by hand."
+            )
+    if report.incomplete:
+        print(f"Stopped early: {report.incomplete}", file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_FINDINGS if an.findings or an.key_unknown else EXIT_OK
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     validate(parser, args)
+    if args.from_capture is not None:
+        return offline_main(args)
     if args.mac is None and args.ip is None:
         typed = input("Client MAC or IP address: ").strip()
         if norm_mac(typed):
@@ -1698,36 +2187,7 @@ def main(argv=None):
     except (Exception, KeyboardInterrupt) as error:  # noqa: BLE001 - report, keep partial results
         print(f"Check incomplete: {type(error).__name__}", file=sys.stderr)
         report.incomplete = f"interrupted ({type(error).__name__})"
-    if report.incomplete and not report.samples:
-        print(f"Stopped: {report.incomplete}", file=sys.stderr)
-        return EXIT_FAILED
-    for label, _, result in report.session.log if report.session else ():
-        if not label.startswith(FREE_TEXT_LABELS):  # same rule as the capture
-            report.users |= users_in_text(result.output)
-    an = analyse(report)
-    lines = render(report, an, args)
-    folder = args.output / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    missing = write_outputs(folder, report, an, args, lines)
-    print("\n".join(lines))
-    print("Output:", folder.resolve())
-    if missing is not None:
-        print(
-            "CAPTURE: redaction is best-effort. Read every file in raw/ before you share it."
-        )
-        print(
-            "Names in layouts the script does not recognise (for example an AP name "
-            "in mobility text) are not found. Add them with --redact TEXT."
-        )
-        if missing:
-            print(
-                "Could not identify: "
-                + ", ".join(missing)
-                + ". Check those values by hand."
-            )
-    if report.incomplete:
-        print(f"Stopped early: {report.incomplete}", file=sys.stderr)
-        return EXIT_FAILED
-    return EXIT_FINDINGS if an.findings or an.key_unknown else EXIT_OK
+    return publish(report, args)
 
 
 if __name__ == "__main__":
