@@ -255,3 +255,6 @@ ap_reports/
 ap_discovery.csv
 ap_logs/
 .[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9].tmp
+
+# Wireless troubleshooting reports (client data, may include captured output)
+ts_reports/
