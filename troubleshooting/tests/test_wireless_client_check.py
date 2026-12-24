@@ -1442,7 +1442,9 @@ class CaptureRound2(Base):
             "2026/12/24 10:22:00.100 {wncd_x}: Association received. BSSID 1111.2222.3333,"
             f" WLAN {SSID}, Slot 1 AP 1111.2222.3330, {AP}\n"
             f"2026/12/24 10:22:10 name: {AP}: joined; ap {AP.lower()} host {HOSTNAME}.corp.example\n"
-            "2026/12/24 10:22:20 Client roam. Policy Profile : roam\n"
+            "2026/12/24 10:22:20 Client roam.\n"
+            "Policy Profile : roam\n"
+            "User : roam\n"
             "2026/12/24 10:22:30 note SitewordHQ-Building seen\n"
         )
 
@@ -1455,6 +1457,7 @@ class CaptureRound2(Base):
             self.assertNotIn(seed.lower(), blob.lower(), seed)
         log = next(raw.glob("*wireless_log.txt")).read_text(encoding="utf-8")
         self.assertIn("Policy Profile : roam", log)  # free text is not learned from
+        self.assertIn("User : roam", log)
         self.assertIn("Client roam.", log)
 
     def test_ap_name_learned_from_summary_row_alone(self):
