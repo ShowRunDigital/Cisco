@@ -93,6 +93,7 @@ Do not re-run discovery and expect your edits to carry over. A new run writes a 
 | Column | Who writes it | Notes |
 | --- | --- | --- |
 | `New_Ethernet_MAC` | **You.** | The wired Ethernet MAC of the replacement 9166. Accepted as `0010.2030.4060`, `001020304060`, `00:10:20:30:40:60` or `00-10-20-30-40-60`. Must be a unicast, non-zero MAC. **Leave it blank for any AP you are not replacing yet.** Blank rows are skipped. |
+| `Verified_Staging` | **Automatic.** | Appended by `--verify --apply` after a fresh controller check confirms the exact staging name, Ethernet MAC, serial and staging tags. Keep this column with the CSV. Never populate it by hand. |
 | `New_Serial` | **`--verify --apply`** writes it from the serial the new AP reports. | You do not need to fill it. `--provision` refuses a row where it is blank. `--cutover`, `--validate` and `--cleanup` require the live serial to equal it. If you fill it by hand, `--verify` requires the live serial to match. |
 | `Batch` | **You**, optional. | Column D, right after `New_Serial`. Blank by default; discovery never fills it. Type any label you like for your own grouping, such as `1`, `2`, `HQ-01` or `Hartford-01`. There is no format rule. Lifecycle does not require the column, and an older CSV without it works as before. Only `--batch LABEL` uses it, to pick rows; without `--batch` it is ignored. `--verify --apply` keeps every row and column, `Batch` included, when it rewrites the CSV, whatever batch you ran. Re-running discovery writes a new file with `Batch` blank. |
 
@@ -202,6 +203,10 @@ The rename is the only command sent. Check the `New_Serial` in the CSV against t
 
 Physical: **unplug the staged 9166** so it leaves the controller. The old AP stays in service.
 
+**Rename check.** Before moving a MAC from staging to production, preview and apply both require a matching `Verified_Staging` value (`STG-<MAC>/<serial>`). A typed serial alone cannot advance the row. One missing or mismatched confirmation blocks the selected batch before any changes. For older staged rows, run `--verify --image <version> --apply` while joined under AP-STAGING, even if already named correctly. Then disconnect and preview provisioning again. A new stage assignment or verification retry clears previous evidence before executing that row, backing up the CSV first.
+
+This records the last confirmed name. Offline APs can change after verification, and the CSV is editable. Already provisioned rows with matching tags remain read-only and print a warning if the confirmation is missing or mismatched. The live cutover checks still apply.
+
 Preconditions: the new AP is not joined, `New_Serial` is filled, the old AP is still joined and unchanged (including its `ap <old-mac>` block, which must still match the CSV), and the new MAC's block holds either the staging tags or already the production tags (then `PASS / no change`). `--image` is ignored here.
 
 What changes: the new MAC's block gets the production tags from the CSV. Recovery: put the staging tags back.
@@ -287,7 +292,7 @@ On exit 1 lifecycle prints `STOPPED: <ErrorType>: <reason>. Check live state bef
 1. **Check live state first.** Do not assume the failing command did or did not take effect. Look at the AP on the controller (`show ap summary`, `show ap name <name> config general`, `show ap tag summary`, `show running-config | section ^ap`).
 2. **Preview the same step again.** The preview works from live state. Rows already done show `PASS / no change`; rows still to do show their commands. Earlier rows in a batch are not rolled back.
 3. **Manual recovery.** Each previewed action prints `Manual recovery (check state first): ...`. These are written to the log too. Use them only after step 1.
-4. If `--verify` stopped with `CSV changed; verify serial before rerun`, the rename may have happened but the serial was not saved. Open the CSV, confirm what changed, then run `--verify` again; it will not rename a second time.
+4. If `--verify` stopped with `CSV changed; review staging record before rerun`, the rename may have happened but the serial was not saved. Open the CSV, confirm what changed, then run `--verify` again; it will not rename a second time.
 5. The scripts never retry a disruptive command.
 6. **Nothing is saved to startup-config.** The script never runs `write memory`. Save under your change process once you are happy, and consider what a controller reload before then would do to the changes.
 
