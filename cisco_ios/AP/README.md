@@ -225,7 +225,11 @@ Preconditions:
 - Its mode equals the CSV `Mode`.
 - DHCP rows: it holds a DHCP address that is a usable host in the CSV's subnet (`IP` and `Mask`), is not the gateway, and comes with the CSV's `Mask` and `Gateway`. The address may differ from the CSV `IP`. A blank or invalid `IP`, `Mask` or `Gateway` in the CSV, or a missing value on the live AP, blocks the row and nothing is sent. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
 
-What changes: rename to the old AP's name; if the CSV says static, `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial before sending the IP command. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
+Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs from discovery, in tertiary, secondary, primary order. It skips blank or default locations and unset preferences, leaving existing values alone. Incomplete controller pairs block the preview. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
+
+The script checks the AP identity and reads back each changed setting before proceeding. After an interruption, run the same `--cutover` preview without `--apply` and confirm only the remaining changes are listed. If the AP moves controllers or a readback fails, check where the AP joined and review its live configuration before retrying. The log records previous preferences for manual recovery. Both `--validate` and `--cleanup` require the populated settings to match. These changes have been tested with a simulated controller only.
+
+For static addressing the last command is `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial before sending the IP command. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
 
 ```
 python3 cisco_ios/AP/ap_lifecycle.py --cutover --csv $CSV --host <controller-ip> --only AP-OLD-01
