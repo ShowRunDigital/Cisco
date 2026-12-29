@@ -227,7 +227,7 @@ Preconditions:
 
 Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs from discovery, in tertiary, secondary, primary order. It skips blank or default locations and unset preferences, leaving existing values alone. Incomplete controller pairs block the preview. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
 
-The script checks the AP identity and reads back each changed setting before proceeding. If the AP moves controllers or a readback fails, check where the AP joined and review its live configuration before retrying. The log records previous preferences for manual recovery. Both `--validate` and `--cleanup` require the populated settings to match. These changes have been tested with a simulated controller only.
+The script checks the AP identity and reads back each changed setting before proceeding. After an interruption, run the same `--cutover` preview without `--apply` and confirm only the remaining changes are listed. If the AP moves controllers or a readback fails, check where the AP joined and review its live configuration before retrying. The log records previous preferences for manual recovery. Both `--validate` and `--cleanup` require the populated settings to match. These changes have been tested with a simulated controller only.
 
 For static addressing the last command is `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial before sending the IP command. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
 
