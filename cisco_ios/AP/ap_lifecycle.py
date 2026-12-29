@@ -8,7 +8,7 @@ Use --batch LABEL to run only rows whose Batch cell equals LABEL (repeatable).
   --verify      While joined: inspect active software and serial, assign STG-MAC.
                 Supply --image EXACT_AP_VERSION to apply. Close Excel first.
   --provision   After unplugging staged units: restore destination tags offline.
-  --cutover     At destination after old AP removed: rename, then transfer IP.
+  --cutover     At destination after old AP removed: rename, restore location and controller preferences, then transfer IP.
   --validate    After rejoin: compare identity, tags, mode and addressing.
   --cleanup     After acceptance: remove only the old static AP tag block.
 
@@ -151,6 +151,9 @@ def general(text):
         return next((d[k] for k in keys if k in d), "")
 
     return dict(
+        Location=get("cisco ap location", "ap location").strip('"'),
+        **{role + "_WLC": get(role.lower() + " cisco controller name") for role in ROLES},
+        **{role + "_IP": get(role.lower() + " cisco controller ip address") for role in ROLES},
         name=get("cisco ap name", "ap name"),
         serial=get("ap serial number", "cisco ap serial number", "serial number"),
         version=get("software version", "ap software version", "ios version"),
@@ -160,6 +163,37 @@ def general(text):
         mask=get("ip netmask", "ip subnet mask", "subnet mask", "netmask"),
         gateway=get("gateway ip address", "default gateway"),
     )
+
+
+ROLES = ("Tertiary", "Secondary", "Primary")
+UNSET = {"", "none", "not configured", "n/a", "unset"}
+
+
+def preference_changes(row, info):
+    """Return safe CLI suffixes for explicitly populated discovery fields only."""
+    changes = []
+    location = row.get("Location", "").strip()
+    if location.lower() not in UNSET | {"default location"} and location != info["Location"]:
+        check(re.fullmatch(r"[A-Za-z0-9 .,()_:/&'#-]+", location),
+              "Unsupported characters in Location; review manually")
+        changes.append(f'location "{location}"')
+    seen = set()
+    for role in ROLES:
+        name = row.get(role + "_WLC", "").strip()
+        ip = row.get(role + "_IP", "").strip()
+        if name.lower() in UNSET and ip.lower() in UNSET | {"0.0.0.0", "::"}:
+            continue
+        check(name.lower() not in UNSET and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name),
+              f"Check {role} controller name/IP pair")
+        address = ipaddress.IPv4Address(ip)
+        check(not (address.is_unspecified or address.is_multicast or address.is_loopback
+                   or address.is_reserved or address.is_link_local), f"Check {role}_IP")
+        check(ip not in seen and name.lower() not in seen, "Duplicate controller preference")
+        seen.update((ip, name.lower()))
+        current = (info[role + "_WLC"], info[role + "_IP"])
+        if current != (name, ip):
+            changes.append(f"controller {role.lower()} {name} {ip}")
+    return changes
 
 
 def inventory(text):
@@ -401,6 +435,9 @@ def plan(c, r, mode, image):
     )
     check(info["mode"] and info["mode"].lower() == r["Mode"].lower(), "AP mode mismatch")
     ipcmd = addressing(r, info)
+    settings = preference_changes(r, info)
+    if mode != "cutover":
+        check(not settings, "Pending location/controller changes: " + ", ".join(settings))
     if mode == "cutover":
         check(
             not ipcmd or not any(k != new and r["IP"] in v[2].split() for k, v in live.items()),
@@ -410,6 +447,11 @@ def plan(c, r, mode, image):
         if name != n:
             cmds.append(f"ap name {name} name {n}")
             undo.append(f"ap name {n} name {temp}")
+        if settings:
+            log("  Before changes: " + repr({k: info[k] for k in info
+                if k == "Location" or k.endswith(("_IP", "_WLC"))}))
+            log("  Review controller reachability. Restore prior preferences manually if needed.")
+            cmds.extend(f"ap name {n} {setting}" for setting in settings)
         if ipcmd:
             cmds.append(ipcmd)
             undo.insert(0, f"ap name {n} no static-ip")
@@ -440,7 +482,23 @@ def execute(c, action):
         check(actual == expected, "Controller tag readback failed")
     else:
         for cmd in cmds:
-            if " static-ip " in cmd:
+            operation = cmd.split()[3]
+            if operation in ("location", "controller"):
+                c.snapshot()
+                check(addr in c.live and c.live[addr][0] == expected, "Check AP identity before settings")
+                query = f"show ap name {expected} config general"
+                check(general(c.show(query))["serial"] == serial, "Serial mismatch before settings")
+                c.show(cmd)
+                data = general(c.show(query))
+                check(data["serial"] == serial and data["name"] == expected, "Check controller for AP rejoin")
+                if operation == "location":
+                    check(data["Location"] == cmd.split('"')[1], "Location readback failed; preview again")
+                else:
+                    role, wlc, ip = cmd.split()[4:]
+                    key = role.title()
+                    check((data[key + "_WLC"], data[key + "_IP"]) == (wlc, ip),
+                          "Controller readback failed; check AP registration before continuing")
+            elif operation == "static-ip":
                 c.snapshot()
                 check(addr in c.live and c.live[addr][0] == expected, "Name not confirmed before IP change")
                 check(
@@ -575,3 +633,4 @@ if __name__ == "__main__":
     except (Exception, KeyboardInterrupt) as exc:
         log(f"STOPPED: {type(exc).__name__}: {exc}. Check live state before rerunning.")
         sys.exit(1)
+
