@@ -369,6 +369,10 @@ class Controller:
         return data
 
 
+def staging_record(name, serial):
+    return f"{name}/{serial}"
+
+
 def plan(c, r, mode, image):
     n, old, new = r["AP_Name"], mac(r["Ethernet_MAC"]), mac(r["New_Ethernet_MAC"])
     temp = "STG-" + new.replace(".", "").upper()
@@ -411,7 +415,17 @@ def plan(c, r, mode, image):
             new not in live and current in (STAGE, target) and r["New_Serial"],
             "Verify, record serial and disconnect staged AP first",
         )
-        return config(new, target, STAGE) if current != target else None
+        confirmed = r.get("Verified_Staging") == staging_record(temp, r["New_Serial"])
+        if current == target:
+            if not confirmed:
+                log("  Already provisioned. Tags match, staging rename unverified.")
+            return None
+        check(
+            confirmed,
+            f"Missing or mismatched staging confirmation for {temp}. "
+            "Run --verify --image <version> --apply while joined under AP-STAGING, then unplug.",
+        )
+        return config(new, target, STAGE)
     check(current == (STAGE if mode == "verify" else target), "Unexpected replacement tag block")
     info = c.joined(new, current, "CW9166")
     name, serial, version = info["name"], info["serial"], info["version"]
@@ -570,24 +584,42 @@ def run(a, ssh):
         log("Confirm service tested and rollback window closed. Removes retired MAC mappings.")
     phrase = a.mode.upper() + " " + str(len(plans))
     check(input(f"Type {phrase} to proceed: ").strip() == phrase, "Cancelled")
-    if a.mode == "verify":
-        shutil.copy2(path, folder / f"{stamp}_before_verify.csv")
+
+    def save_rows():
+        nonlocal baseline
+        tmp = path.with_name(f".{stamp}.tmp")
+        with tmp.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        check(path.read_bytes() == baseline, "CSV changed; review staging record before rerun")
+        os.replace(tmp, path)
+        baseline = path.read_bytes()
+
+    if a.mode == "verify" or (a.mode == "stage" and any(r.get("Verified_Staging") for r, _ in plans)):
+        shutil.copy2(path, folder / f"{stamp}_before_{a.mode}.csv")
+        if "Verified_Staging" not in fields:
+            fields.append("Verified_Staging")
     for i, (r, action) in enumerate(plans, 1):
         log(f"Applying {i}/{len(plans)} {r['AP_Name']}")
         check(path.read_bytes() == baseline, "CSV changed during execution")
         c.snapshot()
         check(plan(c, r, a.mode, a.image) == action, "Live state changed. Preview again.")
+        # A failed retry must never leave an older confirmation usable.
+        if a.mode in ("stage", "verify") and r.get("Verified_Staging"):
+            r["Verified_Staging"] = ""
+            save_rows()
         execute(c, action)
         if a.mode == "verify":
+            c.snapshot()
+            info = c.joined(action[3], STAGE, "CW9166")
+            check(
+                (info["name"], info["serial"]) == action[4:],
+                "Staging name or serial unconfirmed. Keep AP connected and rerun --verify.",
+            )
             r["New_Serial"] = action[-1]
-            tmp = path.with_name(f".{stamp}.tmp")
-            with tmp.open("w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.DictWriter(f, fieldnames=fields)
-                writer.writeheader()
-                writer.writerows(rows)
-            check(path.read_bytes() == baseline, "CSV changed; verify serial before rerun")
-            os.replace(tmp, path)
-            baseline = path.read_bytes()
+            r["Verified_Staging"] = staging_record(action[4], action[-1])
+            save_rows()
         log("  Completed command sequence.")
     log("Review results. Controller configuration was not saved to startup-config.")
 
