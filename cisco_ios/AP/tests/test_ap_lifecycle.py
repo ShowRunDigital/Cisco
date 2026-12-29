@@ -353,6 +353,64 @@ class DhcpRows(LifecycleBase):
                     self.assertIn("BLOCKED", self.output)
 
 
+class StagingConfirmation(LifecycleBase):
+    def setUp(self):
+        super().setUp()
+        write_csv(self.csv, new_serial="FCW0002BBBB")
+        self.wlc.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, STAGING))
+
+    def test_serial_and_preview_are_insufficient(self):
+        before = self.csv.read_bytes()
+        self.wlc.join_new("198.51.100.20")
+        self.run_mode("verify", image=IMAGE)
+        self.assertEqual(self.csv.read_bytes(), before)
+        self.wlc.unplug(NEW_MAC)
+        for apply in (False, True):
+            with self.assertRaisesRegex(ValueError, "1 row"):
+                self.run_mode("provision", apply=apply)
+            self.assertIn("staging confirmation", self.output)
+            self.assertEqual(self.prompted, 0)
+        self.assertEqual(self.wlc.changes, [])
+
+    def test_already_named_and_stale_records(self):
+        self.wlc.join_new("198.51.100.20")
+        self.wlc.aps[NEW_MAC]["name"] = TEMP
+        self.assertEqual(self.apply_step("verify", "VERIFY 1", IMAGE), [])
+        self.wlc.unplug(NEW_MAC)
+        saved = self.csv.read_text(encoding="utf-8-sig")
+        record = TEMP + "/FCW0002BBBB"
+        self.assertIn(record, saved)
+        for wrong in ("", "AP0010.2030.4060/FCW0002BBBB", TEMP + "/WRONG", "STG-001020304070/FCW0002BBBB"):
+            self.csv.write_text(saved.replace(record, wrong), encoding="utf-8-sig")
+            with self.assertRaises(ValueError):
+                self.run_mode("provision", apply=True)
+            self.assertIn("staging confirmation", self.output)
+        self.assertEqual(self.wlc.changes, [])
+
+    def test_failed_retry_invalidates_old_record(self):
+        self.wlc.join_new("198.51.100.20")
+        self.apply_step("verify", "VERIFY 1", IMAGE)
+        self.wlc.aps[NEW_MAC]["name"] = "AP-LAB"
+        send = self.wlc.send_command
+
+        def ignore_rename(cmd, **kwargs):
+            return "" if cmd.startswith("ap name ") else send(cmd, **kwargs)
+
+        with mock.patch.object(self.wlc, "send_command", side_effect=ignore_rename):
+            with self.assertRaisesRegex(ValueError, "Rename unconfirmed"):
+                self.apply_step("verify", "VERIFY 1", IMAGE)
+        self.wlc.unplug(NEW_MAC)
+        with self.assertRaises(ValueError):
+            self.run_mode("provision")
+        self.assertIn("staging confirmation", self.output)
+
+    def test_legacy_production_tags_are_read_only(self):
+        self.wlc.cfg[NEW_MAC] = dict(zip(ap_lifecycle.KEYS, PROD))
+        result = self.run_mode("provision", apply=True)
+        self.assertIn("staging rename unverified", result)
+        self.assertEqual(self.wlc.changes, [])
+
+
 class StageChecks(LifecycleBase):
     """--stage checks the CSV addressing and mode against the old AP only."""
 
@@ -650,7 +708,7 @@ class BatchColumn(LifecycleBase):
         self.wlc.join_new("198.51.100.20")
         self.apply_step("verify", "VERIFY 1", image=IMAGE)
         header, rows = self.read_back()
-        self.assertEqual(header, list(self.WITH_BATCH))
+        self.assertEqual(header, [*self.WITH_BATCH, "Verified_Staging"])
         self.assertEqual(header.index("Batch"), header.index("New_Serial") + 1)
         self.assertEqual([r["Batch"] for r in rows], list(self.BATCHES))
         self.assertEqual(rows[0]["New_Serial"], "FCW0002BBBB")
@@ -760,6 +818,26 @@ class BatchHelpers(LifecycleBase):
 
 class BatchFilter(BatchHelpers):
     """--batch LABEL selects rows by the Batch cell. Fake controller only."""
+
+    def test_missing_confirmation_blocks_entire_batch(self):
+        self.build()
+        self.run_mode("stage", apply=True, answer="STAGE 2", batch=["1"])
+        self.join(0)
+        self.run_mode("verify", apply=True, answer="VERIFY 1", image=IMAGE, only=["AP-A1"])
+        self.wlc.unplug(self.new(0))
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        rows[1]["New_Serial"] = "FCW2001BBBB"
+        with self.csv.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        self.wlc.changes.clear()
+        with self.assertRaisesRegex(ValueError, "1 row"):
+            self.run_mode("provision", apply=True, batch=["1"])
+        self.assertIn("staging confirmation", self.output)
+        self.assertEqual(self.prompted, 0)
+        self.assertEqual(self.wlc.changes, [])
 
     def test_no_batch_selects_every_mapped_row(self):
         self.build()
@@ -921,7 +999,7 @@ class BatchFilter(BatchHelpers):
         with self.csv.open(encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
             header, rows = reader.fieldnames, list(reader)
-        self.assertEqual(header, list(self.HEAD))
+        self.assertEqual(header, [*self.HEAD, "Verified_Staging"])
         self.assertEqual(len(rows), len(self.SPECS))
         self.assertEqual(rows[2]["New_Serial"], "FCW2002BBBB")
         self.assertEqual([r["Batch"] for r in rows], [s[1] for s in self.SPECS])
