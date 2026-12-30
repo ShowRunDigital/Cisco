@@ -157,6 +157,82 @@ class TestRestore(t.LifecycleBase):
             self.apply_step("cutover", "CUTOVER 1")
         self.assertEqual(self.settings_sent(), [])
 
+    def add_conflict(self):
+        self.w.aps[t.OTHER_MAC] = dict(t.old_ap(), name="OTHER", radio="0010.2030.4071")
+
+    def test_conflict_arriving_during_preferences_blocks_handoff(self):
+        send = self.w.send_command
+
+        def add_after_settings(cmd, **kwargs):
+            value = send(cmd, **kwargs)
+            if " controller primary " in cmd:
+                self.add_conflict()
+            return value
+
+        with mock.patch.object(self.w, "send_command", add_after_settings):
+            with self.assertRaisesRegex(ValueError, "Another joined AP"):
+                self.apply_step("cutover", "CUTOVER 1")
+        self.assertNotIn(t.STATIC_CMD, self.w.changes)
+        self.assertIn("Inspect current AP (possibly partial): AP-OLD", self.output)
+        self.assertIn(t.OLD_MAC, self.w.cfg)
+
+    def test_duplicate_after_static_handoff_blocks_noop_validate_and_cleanup(self):
+        self.apply_step("cutover", "CUTOVER 1")
+        self.add_conflict()
+        self.w.changes.clear()
+        for mode in ("cutover", "validate", "cleanup"):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                self.run_mode(mode, apply=mode != "validate")
+            self.assertIn("Another joined AP uses destination address", self.output)
+        self.assertFalse(self.w.changes)
+        self.assertIn(t.OLD_MAC, self.w.cfg)
+
+    def test_unexpected_controller_blocks_all_roles_and_partial_live_pairs(self):
+        self.apply_step("cutover", "CUTOVER 1")
+        self.w.changes.clear()
+        for role in m.ROLES:
+            for suffix in ("Name", "IP Address"):
+                with self.subTest(role=role, suffix=suffix):
+                    original = self.r.copy()
+                    self.r.update({role + "_WLC": "", role + "_IP": ""})
+                    self.save()
+                    key = role + " Cisco Controller " + suffix
+                    value = self.state.pop(key)
+                    for mode in ("cutover", "validate", "cleanup"):
+                        with self.assertRaises(ValueError):
+                            self.run_mode(mode, apply=mode != "validate")
+                        self.assertIn(f"Unexpected {role} controller", self.output)
+                    self.state[key] = value
+                    self.r = original
+        self.assertFalse(self.w.changes)
+
+    def test_unexpected_full_primary_pair(self):
+        self.prepare_cutover(Primary_IP="0.0.0.0", Primary_WLC="Not Configured")
+        self.state["Primary Cisco Controller Name"] = "UNEXPECTED"
+        self.state["Primary Cisco Controller IP Address"] = "192.0.2.47"
+        with self.assertRaises(ValueError):
+            self.run_mode("cutover", apply=True)
+        self.assertIn("Unexpected Primary controller", self.output)
+        self.assertFalse(self.w.changes)
+        self.state["Primary Cisco Controller Name"] = "Not Configured"
+        self.state["Primary Cisco Controller IP Address"] = "0.0.0.0"
+        self.run_mode("cutover")
+
+    def test_balanced_location_quotes_round_trip(self):
+        self.prepare_cutover(Location='"East Wing 123"')
+        self.apply_step("cutover", "CUTOVER 1")
+        self.assertIn('ap name AP-OLD location "East Wing 123"', self.w.changes)
+        self.state["Cisco AP Location"] = '"East Wing 123"'
+        self.run_mode("validate")
+
+    def test_unsafe_location_still_blocks_before_rename(self):
+        for value in ('"Room', 'Room"', '""Room""', 'Room\nOffice', 'Room "A"'):
+            with self.subTest(location=value), self.assertRaises(ValueError):
+                self.prepare_cutover(Location=value)
+                self.run_mode("cutover", apply=True)
+            self.assertIn("Unsupported characters", self.output)
+            self.assertFalse(self.w.changes)
+
     def test_invalid(self):
         for k, v in [
             ("Primary_IP", ""),
@@ -276,3 +352,102 @@ class BatchRestore(t.BatchHelpers):
         self.assertIn(reason, self.output)
         self.assertFalse(self.wlc.changes)
         self.assertEqual(self.prompted, 0)
+
+
+class RetrySafety(t.LifecycleBase):
+    def setUp(self):
+        super().setUp()
+        self.apply_step("stage", "STAGE 1")
+        self.wlc.join_new("198.51.100.45")
+        self.apply_step("verify", "VERIFY 1", t.IMAGE)
+        self.wlc.aps[t.NEW_MAC]["name"] = "AP0010.2030.4060"
+        self.wlc.changes.clear()
+
+    def test_failed_apply_preflight_invalidates_old_confirmation(self):
+        before = self.csv.read_bytes()
+        with self.assertRaises(ValueError):
+            self.run_mode("verify", apply=True, image="99.1.1")
+        self.assertEqual(self.prompted, 0)
+        self.assertFalse(self.wlc.changes)
+        self.assertTrue(any(p.read_bytes() == before for p in self.dir.glob("ap_logs/*_before_verify.csv")))
+        self.wlc.unplug(t.NEW_MAC)
+        with self.assertRaises(ValueError):
+            self.run_mode("provision", apply=True)
+        self.assertIn("staging confirmation", self.output)
+        self.assertFalse(self.wlc.changes)
+
+    def test_failed_preview_does_not_edit_csv(self):
+        before = self.csv.read_bytes()
+        with self.assertRaises(ValueError):
+            self.run_mode("verify", image="99.1.1")
+        self.assertEqual(self.csv.read_bytes(), before)
+
+    def test_production_evidence_survives_mistaken_verify(self):
+        self.wlc.cfg[t.NEW_MAC] = dict(zip(m.KEYS, t.PROD))
+        before = self.csv.read_bytes()
+        with self.assertRaises(ValueError):
+            self.run_mode("verify", apply=True, image=t.IMAGE)
+        self.assertEqual(self.csv.read_bytes(), before)
+
+    def test_interrupted_detail_read_invalidates_staged_evidence(self):
+        send = self.wlc.send_command
+
+        def interrupted(cmd, **kwargs):
+            if cmd == "show ap name AP0010.2030.4060 config general":
+                raise TimeoutError("detail read interrupted")
+            return send(cmd, **kwargs)
+
+        with mock.patch.object(self.wlc, "send_command", interrupted), self.assertRaises(TimeoutError):
+            self.run_mode("verify", apply=True, image=t.IMAGE)
+        self.wlc.unplug(t.NEW_MAC)
+        with self.assertRaises(ValueError):
+            self.run_mode("provision", apply=True)
+        self.assertIn("staging confirmation", self.output)
+
+    def test_successful_retry_restores_evidence(self):
+        with self.assertRaises(ValueError):
+            self.run_mode("verify", apply=True, image="99.1.1")
+        self.apply_step("verify", "VERIFY 1", t.IMAGE)
+        self.wlc.unplug(t.NEW_MAC)
+        self.apply_step("provision", "PROVISION 1")
+
+
+class BatchRecovery(t.BatchHelpers):
+    def setUp(self):
+        super().setUp()
+        self.build(specs=t.BatchHelpers.SPECS[:3])
+
+    def test_late_drift_in_last_row_blocks_first_write(self):
+        snapshot = m.Controller.snapshot
+        calls = 0
+
+        def drift(c):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.wlc.unplug(self.old(2))
+            snapshot(c)
+
+        with mock.patch.object(m.Controller, "snapshot", drift), self.assertRaises(ValueError):
+            self.apply_step("stage", "STAGE 3")
+        self.assertEqual(self.prompted, 1)
+        self.assertFalse(self.wlc.changes)
+
+    def test_mid_batch_stop_records_progress_and_replans_only_remaining(self):
+        send = self.wlc.send_config_set
+
+        def fail_second(cmds, **kwargs):
+            if self.new(1) in cmds[0]:
+                raise TimeoutError("simulated disconnect")
+            return send(cmds, **kwargs)
+
+        with mock.patch.object(self.wlc, "send_config_set", fail_second), self.assertRaises(TimeoutError):
+            self.apply_step("stage", "STAGE 3")
+        log = next(self.dir.glob("ap_logs/*_stage.log")).read_text(encoding="utf-8")
+        self.assertIn("Completed sequences: AP-A1", log)
+        self.assertIn("Inspect current AP (possibly partial): AP-A2", log)
+        self.assertIn("Not started: AP-B1", log)
+        self.assertEqual(self.changed_macs(), {0})
+        self.wlc.changes.clear()
+        self.apply_step("stage", "STAGE 2")
+        self.assertEqual(self.changed_macs(), {1, 2})

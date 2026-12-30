@@ -77,7 +77,7 @@ Give exactly one mode. None, or more than one, is a usage error (exit 2).
 | `--only ONLY` | All rows that have a `New_Ethernet_MAC`. Repeat for several APs. Give the **old AP name**, exact case. A name that is not in the CSV, or has no `New_Ethernet_MAC`, stops the run before it connects. |
 | `--batch LABEL` | No batch filter: all rows that have a `New_Ethernet_MAC`. Repeat for several batches. Selects rows whose `Batch` cell equals the label, exact case, after trimming spaces (`1` is not `01`). Combined with `--only`, a row must match both. See [Running one batch](#running-one-batch). |
 | `--image IMAGE` | No version pinned. Required for `--verify --apply`. In `--verify`, `--cutover`, `--validate` and `--cleanup`, a given value must equal the AP's reported version exactly (those modes also always require the version to look like `17.12.5.41`). `--stage` and `--provision` ignore it. |
-| `--apply` | Preview only: shows the commands and recovery commands, changes nothing. With it, the script asks you to type a confirmation phrase, then executes. |
+| `--apply` | Preview only: shows the commands and recovery commands, changes nothing. Controller writes require a confirmation phrase. A failed verify apply can invalidate stale CSV evidence before the prompt (see Step 4). |
 | `-h`, `--help` | Prints help and exits 0. |
 
 ## 4. The CSV
@@ -200,6 +200,8 @@ Physical: connect the new 9166 to a switch port where it gets a DHCP address and
 
 Preconditions: everything from step 3 still holds, the new AP is joined and registered with a model starting `CW9166`, it carries the staging tags, and its addressing is DHCP. The script reads its serial and software version. It does **not** upgrade the AP.
 
+**Retry protection.** A preview leaves the CSV unchanged. With `--verify --image <version> --apply`, a failed row check backs up the CSV and clears stale `Verified_Staging` values for failed rows and pending renames, even before the controller confirmation prompt. Already provisioned rows matching their production tags are excluded. After confirmation the script clears prior evidence for the planned verification rows together, then restores each record only after a successful live name and serial check. If interrupted, keep the APs connected and verify the outstanding rows again. If the CSV could not be saved, inspect it before proceeding.
+
 Running `--verify` again on a row that is already done (the AP already named `STG-<MAC>`) does **not** show `PASS / no change`. It shows an empty `exec:` plan. With `--apply` it still asks for `VERIFY <n>`, copies the CSV to a new `_before_verify.csv`, sends no command, and rewrites the CSV. Harmless, but do not read it as a sign that something changed on the controller.
 
 What changes: the AP is renamed `STG-<MAC in capitals, no dots>`, and its serial is written to `New_Serial` in the CSV. Before it writes, it copies the CSV to `ap_logs/<stamp>_before_verify.csv`. The CSV is replaced through a temp file.
@@ -244,11 +246,11 @@ Preconditions:
 - Its mode equals the CSV `Mode`.
 - DHCP rows: it holds a DHCP address that is a usable host in the CSV's subnet (`IP` and `Mask`), is not the gateway, and comes with the CSV's `Mask` and `Gateway`. The address may differ from the CSV `IP`. A blank or invalid `IP`, `Mask` or `Gateway` in the CSV, or a missing value on the live AP, blocks the row and nothing is sent. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
 
-Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs from discovery, in tertiary, secondary, primary order. It skips blank or default locations and unset preferences, leaving existing values alone. Incomplete controller pairs block the preview. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
+Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs from discovery, in tertiary, secondary, primary order. It skips blank or default locations. A single pair of surrounding double quotes is accepted in location data. Embedded quotes and unsupported characters block planning. Incomplete controller pairs block the preview. If the CSV leaves a controller role unset but the replacement reports a configured name or IP, cutover, validation and cleanup stop for review. Compare the intended preferences with the live AP before proceeding. The script never clears an unexpected controller automatically. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
 
 The script checks the AP identity and reads back each changed setting before proceeding. After an interruption, run the same `--cutover` preview without `--apply` and confirm only the remaining changes are listed. If the AP moves controllers or a readback fails, check where the AP joined and review its live configuration before retrying. The log records previous preferences for manual recovery. Both `--validate` and `--cleanup` require the populated settings to match. These changes have been tested with a simulated controller only.
 
-For static addressing the last command is `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial before sending the IP command. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
+For static addressing the last command is `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`. The script re-reads name and serial and checks a fresh AP summary for another joined AP using the target address immediately before sending the IP command. Cutover, validation and cleanup also check for conflicts when the replacement already has the static address. This check covers joined APs on this WLC only. Confirm address availability independently and keep the original disconnected. A summary check cannot reserve an address. It does not read the address back afterwards. The AP is expected to drop and rejoin on the new address.
 
 ```
 python3 cisco_ios/AP/ap_lifecycle.py --cutover --csv $CSV --host <controller-ip> --only AP-OLD-01
@@ -305,6 +307,8 @@ On exit 1 lifecycle prints `STOPPED: <ErrorType>: <reason>. Check live state bef
 <a id="after-a-stopped-run"></a>
 ### After a stopped run
 
+After confirmation, lifecycle checks the entire selection again before the first controller write, then checks each planned AP immediately before its turn. A change in a later row during confirmation can stop the batch before any controller writes. If a command or per-row check fails mid-run, the log lists completed command sequences, the current AP to inspect and unstarted APs. A completed sequence still needs validation after rejoin. A lost connection may leave part of the current row applied. There is no automatic rollback.
+
 1. **Check live state first.** Do not assume the failing command did or did not take effect. Look at the AP on the controller (`show ap summary`, `show ap name <name> config general`, `show ap tag summary`, `show running-config | section ^ap`).
 2. **Preview the same step again.** The preview works from live state. Rows already done show `PASS / no change`; rows still to do show their commands. Earlier rows in a batch are not rolled back.
 3. **Manual recovery.** Each previewed action prints `Manual recovery (check state first): ...`. These are written to the log too. Use them only after step 1.
@@ -354,7 +358,7 @@ These need no Netmiko and no network. Some tests call `git check-ignore`, so run
 
 | Check | Why |
 | --- | --- |
-| In `run`: all rows must pass planning or **nothing** is sent (`check(not errors, ...)`). | A partial batch leaves APs half-moved. |
+| In `run`: all selected rows must pass planning before controller changes are submitted. | A partial batch leaves APs half-moved. |
 | In `run`: the typed phrase, then for each AP a CSV byte comparison and a fresh `plan()` that must equal the previewed action. | Stops the script acting on a preview that is out of date or on a file you have since edited. |
 | In `plan`: the original AP's tag block must exist and equal the CSV tags (except `cleanup` and `validate` after the block is gone). | It is the record of how the old AP was tagged, and the way back. `test_original_block_required_outside_cleanup_and_validate` guards it. |
 | `mapped`: any line in an AP block other than the three tags blocks the row. | Prevents `no ap <mac>` from deleting settings the script does not know about. |
