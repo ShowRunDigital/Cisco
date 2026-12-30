@@ -64,6 +64,7 @@ Give exactly one mode. None, or more than one, is a usage error (exit 2).
 | Option | Meaning, and what happens if you leave it out |
 | --- | --- |
 | `--stage` | Map the new AP's wired MAC to `AP-STAGING` before it is plugged in. |
+| `--restore` | Optional recovery for one named batch of offline replacements. Return production tags to staging before reconnecting. |
 | `--verify` | While the new AP is joined: check its model, serial and software, rename it `STG-<MAC>`, record its serial in the CSV. |
 | `--provision` | After the staged unit is unplugged: give its MAC the real site, policy and RF tags. |
 | `--cutover` | At the destination, old AP removed: rename the new AP to the old name, set the static IP if the old one had one. |
@@ -179,6 +180,18 @@ What changes: a new `ap <new-mac>` block with `site-tag default-site-tag`, `poli
 python3 cisco_ios/AP/ap_lifecycle.py --stage --csv $CSV --host <controller-ip> --only AP-OLD-01
 python3 cisco_ios/AP/ap_lifecycle.py --stage --csv $CSV --host <controller-ip> --only AP-OLD-01 --apply
 ```
+
+### Optional recovery before reconnecting provisioned APs
+
+Keep replacements unplugged. Close Excel. Use the same WLC and CSV. `--restore` requires exactly one distinct batch label and targets every mapped member unless narrowed with repeated `--only` original AP names. Review the preview list against the physical units. Blank replacement MACs are skipped with a warning.
+
+```powershell
+.\.venv\Scripts\python.exe .\AP-Lifecycle\ap_lifecycle.py --restore --batch lab1 --only AP-OLD-01 --csv .\AP-Lifecycle\ap_discovery.csv
+```
+
+Append `--apply` and confirm `RESTORE <count>` for the planned rows. The original must still be joined and match inventory. Each replacement must be offline on this controller with its expected production tags or staging tags. The script checks that AP-STAGING has zero WLAN mappings. Any failed preflight blocks the selection. Apply rechecks each row and reads back tag changes. A mid-run error can leave earlier rows changed. Keep units offline and preview again.
+
+Restore sets only the replacement MAC's tags to default-site-tag, AP-STAGING and default-rf-tag. It keeps serial numbers and backs up the CSV before clearing existing Verified_Staging records for selected replacements, even those already staged. No name or IP changes occur. Review the running configuration before saving. Repeat the restore preview and expect PASS / no change for each intended row before plugging in. Run verify with the same selection and image while joined, disconnect, then provision again. This does not guarantee controller discovery or registration.
 
 ### Step 4. Verify
 
