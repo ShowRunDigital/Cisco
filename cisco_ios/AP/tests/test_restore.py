@@ -72,6 +72,91 @@ class TestRestore(t.LifecycleBase):
             self.apply_step("cutover", "CUTOVER 1")
         self.assertNotIn(t.STATIC_CMD, self.w.changes)
 
+    def prepare_cutover(self, name=t.TEMP, **row):
+        self.r.update(row)
+        self.save()
+        self.w.aps[t.NEW_MAC]["name"] = name
+
+    def swap_before_execute(self, **changes):
+        """Change the live AP after planning, just before commands are sent."""
+        real = m.execute
+
+        def swapped(c, action):
+            self.w.aps[t.NEW_MAC].update(changes)
+            return real(c, action)
+
+        patcher = mock.patch.object(m, "execute", swapped)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def settings_sent(self):
+        return [c for c in self.w.changes if isinstance(c, str) and c.split()[3:4] in (["location"], ["controller"])]
+
+    def test_discovery_excel_prefix_is_not_written_to_the_ap(self):
+        self.prepare_cutover(Location="'-Lab 1")
+        self.apply_step("cutover", "CUTOVER 1")
+        self.assertIn('ap name AP-OLD location "-Lab 1"', self.w.changes)
+        self.assertEqual(self.state["Cisco AP Location"], "-Lab 1")
+        self.run_mode("validate")
+        self.assertIn("no change", self.run_mode("cutover"))
+
+    def test_only_the_discovery_prefix_is_stripped(self):
+        def change(location):
+            return m.preference_changes({"Location": location}, m.general(""))
+
+        self.assertEqual(change("'-Lab 1"), ['location "-Lab 1"'])
+        self.assertEqual(change("O'Brien Lab"), ['location "O\'Brien Lab"'])
+        self.assertEqual(change("'Lab 1"), ['location "\'Lab 1"'])
+        self.assertEqual(change("''-Lab 1"), ["location \"''-Lab 1\""])
+        self.assertEqual(change("-Lab 1"), ['location "-Lab 1"'])
+        self.assertEqual(change("'"), ['location "\'"'])
+        with self.assertRaises(ValueError):
+            change("'=Lab 1")
+
+    def test_location_readback_checked_on_its_own(self):
+        send = self.w.send_command
+
+        def wrong_location(cmd, **kw):
+            value = send(cmd, **kw)
+            if cmd.split()[3:4] == ["location"]:
+                self.state["Cisco AP Location"] = "Somewhere else"
+            return value
+
+        self.prepare_cutover()
+        with mock.patch.object(self.w, "send_command", wrong_location):
+            with self.assertRaisesRegex(ValueError, "Location readback failed"):
+                self.apply_step("cutover", "CUTOVER 1")
+        self.assertNotIn(t.STATIC_CMD, self.w.changes)
+
+    def test_controller_readback_checked_on_its_own(self):
+        send = self.w.send_command
+
+        def wrong_controller(cmd, **kw):
+            value = send(cmd, **kw)
+            if cmd.split()[3:4] == ["controller"]:
+                self.state["Primary Cisco Controller Name"] = "OTHER"
+            return value
+
+        self.prepare_cutover()
+        with mock.patch.object(self.w, "send_command", wrong_controller):
+            with self.assertRaisesRegex(ValueError, "Controller readback failed"):
+                self.apply_step("cutover", "CUTOVER 1")
+        self.assertNotIn(t.STATIC_CMD, self.w.changes)
+
+    def test_identity_checked_before_settings(self):
+        self.prepare_cutover(name="AP-OLD")
+        self.swap_before_execute(name="AP-OTHER")
+        with self.assertRaisesRegex(ValueError, "Check AP identity before settings"):
+            self.apply_step("cutover", "CUTOVER 1")
+        self.assertEqual(self.settings_sent(), [])
+
+    def test_serial_checked_before_settings(self):
+        self.prepare_cutover(name="AP-OLD")
+        self.swap_before_execute(serial="FCW9999ZZZZ")
+        with self.assertRaisesRegex(ValueError, "Serial mismatch before settings"):
+            self.apply_step("cutover", "CUTOVER 1")
+        self.assertEqual(self.settings_sent(), [])
+
     def test_invalid(self):
         for k, v in [
             ("Primary_IP", ""),
@@ -149,9 +234,16 @@ class BatchRestore(t.BatchHelpers):
         self.run_mode("verify", apply=True, answer="VERIFY 1", image=t.IMAGE, batch=["1"], only=["AP-A1"])
         self.wlc.unplug(self.new(0))
         self.wlc.changes.clear()
+        self.assertNotEqual(self.staged_cell(), "")
         self.restore(1)
         self.assertFalse(self.wlc.changes)
+        self.assertEqual(self.staged_cell(), "")
+        self.assertEqual(len(list((self.dir / "ap_logs").glob("*_before_restore.csv"))), 1)
         self.assertIn("Nothing to apply", self.restore())
+
+    def staged_cell(self):
+        with self.csv.open(encoding="utf-8-sig") as f:
+            return next(csv.DictReader(f))["Verified_Staging"]
 
     def test_joined_replacement_blocks_whole_batch(self):
         self.join(1)
