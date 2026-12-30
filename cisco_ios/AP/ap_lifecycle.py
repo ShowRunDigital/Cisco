@@ -5,6 +5,7 @@ Use --only OLD-NAME for a pilot, repeat for several. Blank MACs are skipped.
 Use --batch LABEL to run only rows whose Batch cell equals LABEL (repeatable).
 
   --stage       Before plugging in: map new wired MACs to empty AP-STAGING.
+  --restore     Offline recovery: return one --batch to AP-STAGING before reconnecting.
   --verify      While joined: inspect active software and serial, assign STG-MAC.
                 Supply --image EXACT_AP_VERSION to apply. Close Excel first.
   --provision   After unplugging staged units: restore destination tags offline.
@@ -29,7 +30,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-MODES = "stage verify provision cutover validate cleanup".split()
+MODES = "stage restore verify provision cutover validate cleanup".split()
 KEYS = ("site-tag", "policy-tag", "rf-tag")
 DEFAULT = ("default-site-tag", "default-policy-tag", "default-rf-tag")
 STAGE = (DEFAULT[0], "AP-STAGING", DEFAULT[2])
@@ -74,6 +75,11 @@ def batch_labels(batch):
         if label not in labels:
             labels.append(label)
     return labels
+
+
+def check_scope(mode, batch):
+    if mode == "restore":
+        check(len(batch_labels(batch)) == 1, "--restore requires exactly one --batch label")
 
 
 def unmapped_in_batch(rows, batch):
@@ -386,7 +392,7 @@ def plan(c, r, mode, image):
     def config(addr, tags, before):
         return ("config", tag_commands(addr, tags), tag_commands(addr, before), addr, tags, "")
 
-    if mode in ("stage", "verify", "provision"):
+    if mode in ("stage", "restore", "verify", "provision"):
         check(old in live and live[old][:2] == (n, r["Model"].upper()), "Check original AP identity")
         original = c.joined(old, target, "C9117AXI")
         check(original["serial"] == r["Serial"], "Original serial mismatch")
@@ -405,8 +411,16 @@ def plan(c, r, mode, image):
             addressing(r, original, original=mode != "stage") is None,
             "Original addressing differs from inventory",
         )
-    if mode in ("stage", "verify"):
+    if mode in ("stage", "restore", "verify"):
         c.empty_policy()
+    if mode == "restore":
+        check(new not in live, "Replacement is joined. Disconnect it before restore.")
+        check(current in (target, STAGE), "Missing or unexpected replacement tags. Inspect manually.")
+        if current == target:
+            return config(new, STAGE, target)
+        if r.get("Verified_Staging"):
+            return ("csv", ["Clear Verified_Staging only"], [], new, STAGE, "")
+        return None
     if mode == "stage":
         check(new not in live and current in (None, STAGE), "Replacement online or already assigned")
         return config(new, STAGE, None) if current is None else None
@@ -539,6 +553,7 @@ def run(a, ssh):
     log(f"{a.host} {a.mode} {'APPLY' if a.apply else 'PREVIEW'} | {logfile}")
     baseline = path.read_bytes()
     batch = getattr(a, "batch", None) or []
+    check_scope(a.mode, batch)
     fields, rows, selected = read_csv(path, a.only, batch)
     if batch:
         log("Batch filter: " + ", ".join(batch_labels(batch)))
@@ -578,6 +593,8 @@ def run(a, ssh):
         return
     if a.mode == "verify":
         check(a.image, "Supply --image with the expected AP software version to apply")
+    if a.mode == "restore":
+        log("Keep replacements unplugged. Restore clears staging confirmations. Verify again after join.")
     if a.mode == "cutover":
         log("Confirm old APs unplugged, replacements at destination, IPs free and excluded from DHCP.")
     if a.mode == "cleanup":
@@ -596,7 +613,9 @@ def run(a, ssh):
         os.replace(tmp, path)
         baseline = path.read_bytes()
 
-    if a.mode == "verify" or (a.mode == "stage" and any(r.get("Verified_Staging") for r, _ in plans)):
+    if a.mode == "verify" or (
+        a.mode in ("stage", "restore") and any(r.get("Verified_Staging") for r, _ in plans)
+    ):
         shutil.copy2(path, folder / f"{stamp}_before_{a.mode}.csv")
         if "Verified_Staging" not in fields:
             fields.append("Verified_Staging")
@@ -606,10 +625,11 @@ def run(a, ssh):
         c.snapshot()
         check(plan(c, r, a.mode, a.image) == action, "Live state changed. Preview again.")
         # A failed retry must never leave an older confirmation usable.
-        if a.mode in ("stage", "verify") and r.get("Verified_Staging"):
+        if a.mode in ("stage", "restore", "verify") and r.get("Verified_Staging"):
             r["Verified_Staging"] = ""
             save_rows()
-        execute(c, action)
+        if action[0] != "csv":
+            execute(c, action)
         if a.mode == "verify":
             c.snapshot()
             info = c.joined(action[3], STAGE, "CW9166")
@@ -642,6 +662,7 @@ def main():
     p.add_argument("--image", help="Exact expected AP Software Version, mandatory for --verify --apply")
     p.add_argument("--apply", action="store_true", help="Execute after interactive confirmation")
     a = p.parse_args()
+    check_scope(a.mode, a.batch)
     from netmiko import ConnectHandler
 
     check(not (a.apply and a.mode == "validate"), "--validate is read-only")
