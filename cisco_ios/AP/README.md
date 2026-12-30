@@ -9,7 +9,7 @@ Two Python scripts for replacing C9117AXI access points with CW9166 access point
 | Script | Changes the controller? | What it does |
 | --- | --- | --- |
 | `ap_discovery.py` | **No.** It only sends `show` commands. | Lists the matching old APs and writes a CSV with each AP's tags, serial, mode and addressing. |
-| `ap_lifecycle.py` | **Only with `--apply`.** Without it, it sends `show` commands only. | Moves each AP through six steps (`--stage`, `--verify`, `--provision`, `--cutover`, `--validate`, `--cleanup`). With `--apply` it changes AP tag mappings, AP names and AP static IPs. |
+| `ap_lifecycle.py` | **Only with `--apply`.** Without it, it sends `show` commands only. | Moves each AP through six steps (`--stage`, `--verify`, `--provision`, `--cutover`, `--validate`, `--cleanup`), plus the optional recovery mode `--restore`. With `--apply` it changes AP tag mappings, AP names, AP static IPs, and at cutover the AP location and controller preferences. |
 
 Commands the scripts send:
 
@@ -17,7 +17,8 @@ Commands the scripts send:
 - Lifecycle, read: the three above, plus `show running-config | section ^ap ....[.]....[.]....$` and `show wireless tag policy detailed AP-STAGING`.
 - Lifecycle, with `--apply` only:
   - config mode: `ap <mac>` with `site-tag`, `policy-tag`, `rf-tag`, then `exit`; or `no ap <mac>`.
-  - exec mode: `ap name <old> name <new>`, `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`.
+  - exec mode: `ap name <old> name <new>`, `ap name <name> static-ip ip-address <ip> netmask <mask> gateway <gw>`, `ap name <name> location "<location>"`, `ap name <name> controller <primary|secondary|tertiary> <controller-name> <controller-ip>`. The location and controller commands are sent at `--cutover` only, and only for populated CSV fields that differ from the live AP. Their syntax is not confirmed (see [Not verified](#8-not-verified)).
+  - After each location or controller command it re-reads `show ap name <name> config general` to check the result.
 
 Neither script runs `write memory`.
 
@@ -125,10 +126,10 @@ One blocked row stops the whole run before any change is sent. Use `--only` to i
 - **Close Excel before every lifecycle run, and while `--verify --apply` runs.** Lifecycle compares the file's bytes before and after each step and stops with `CSV changed during execution` if they differ. `--verify --apply` replaces the file, which also fails while another program has it open on Windows.
 - **Save as CSV, not XLSX.** Prefer "CSV UTF-8". The scripts read and write `utf-8-sig`.
 - **Excel can change values.** It can drop leading zeros, turn text that looks like a number or date into one, or rewrite quoting. Lifecycle rejects malformed MACs and IPs, but cannot see a value that was changed into another valid-looking one. After saving, open the file in a text editor and read the MACs, IPs and serials.
-- Discovery puts a `'` in front of any device-supplied value that starts with `=`, `+`, `-` or `@`, so Excel does not evaluate it as a formula. The apostrophe is real text in the file.
+- Discovery puts a `'` in front of any device-supplied value that starts with `=`, `+`, `-` or `@`, so Excel does not evaluate it as a formula. The apostrophe is real text in the file. Lifecycle strips that one discovery-added apostrophe (an apostrophe followed by `=`, `+`, `-` or `@`) from `Location` before comparing or applying it, so `'-Lab 1` is applied as `-Lab 1`. An apostrophe anywhere else in a location is kept. Lifecycle's location character check still rejects `=`, `+` and `@`, so a location starting with those needs manual handling.
 
 <a id="discovery-review-messages"></a>
-Discovery `Review` messages: `WLC reports tag misconfiguration`, `No verified tag row for name and Ethernet MAC`, `Duplicate name or Ethernet MAC`, `Skipped CLI lookup for unusual AP name`, `Detail lookup failed: <ErrorType>`, `Missing or mismatched detail name`, `<Tag> changed during scan`, `Registration unverified`, `Missing <fields>` (any of `Site_Tag`, `Policy_Tag`, `RF_Tag`, `Mode`, `Serial`, `IP`, `IP_Method`, `Location`), and `Static IP - plan address handoff`. Lifecycle accepts only `Missing Location` and `Static IP - plan address handoff`; it never uses the location. Note that discovery lists the missing fields as one note, for example `Missing IP, Location`, which is **not** accepted. Only `Missing Location` exactly is.
+Discovery `Review` messages: `WLC reports tag misconfiguration`, `No verified tag row for name and Ethernet MAC`, `Duplicate name or Ethernet MAC`, `Skipped CLI lookup for unusual AP name`, `Detail lookup failed: <ErrorType>`, `Missing or mismatched detail name`, `<Tag> changed during scan`, `Registration unverified`, `Missing <fields>` (any of `Site_Tag`, `Policy_Tag`, `RF_Tag`, `Mode`, `Serial`, `IP`, `IP_Method`, `Location`), and `Static IP - plan address handoff`. Lifecycle accepts only `Missing Location` and `Static IP - plan address handoff`. A populated `Location` is applied at `--cutover` (see step 6); a missing one is simply skipped. Note that discovery lists the missing fields as one note, for example `Missing IP, Location`, which is **not** accepted. Only `Missing Location` exactly is.
 
 ## 5. Workflow
 
@@ -185,8 +186,8 @@ python3 cisco_ios/AP/ap_lifecycle.py --stage --csv $CSV --host <controller-ip> -
 
 Keep replacements unplugged. Close Excel. Use the same WLC and CSV. `--restore` requires exactly one distinct batch label and targets every mapped member unless narrowed with repeated `--only` original AP names. Review the preview list against the physical units. Blank replacement MACs are skipped with a warning.
 
-```powershell
-.\.venv\Scripts\python.exe .\AP-Lifecycle\ap_lifecycle.py --restore --batch lab1 --only AP-OLD-01 --csv .\AP-Lifecycle\ap_discovery.csv
+```
+python3 cisco_ios/AP/ap_lifecycle.py --restore --csv $CSV --host <controller-ip> --batch lab1 --only AP-OLD-01
 ```
 
 Append `--apply` and confirm `RESTORE <count>` for the planned rows. The original must still be joined and match inventory. Each replacement must be offline on this controller with its expected production tags or staging tags. The script checks that AP-STAGING has zero WLAN mappings. Any failed preflight blocks the selection. Apply rechecks each row and reads back tag changes. A mid-run error can leave earlier rows changed. Keep units offline and preview again.
@@ -297,7 +298,9 @@ On exit 1 lifecycle prints `STOPPED: <ErrorType>: <reason>. Check live state bef
 | `ap_reports/<timestamp>/*.txt` | discovery `--raw` | Raw CLI output. |
 | `<csv folder>/ap_logs/<stamp>_<mode>.log` | lifecycle | Everything it printed: commands, manual recovery commands, results. Contains serials and IPs. |
 | `<csv folder>/ap_logs/<stamp>_before_verify.csv` | lifecycle `--verify --apply` | Copy of the CSV made before it is rewritten. |
-| `<csv folder>/.<stamp>.tmp` | lifecycle `--verify --apply` | Temporary file, normally replaced at once. If a run stops at that moment it can stay. Delete it by hand. |
+| `<csv folder>/ap_logs/<stamp>_before_stage.csv` | lifecycle `--stage --apply` | Copy of the CSV made before it is rewritten, only when a selected row already has a `Verified_Staging` value to clear. |
+| `<csv folder>/ap_logs/<stamp>_before_restore.csv` | lifecycle `--restore --apply` | Copy of the CSV made before it is rewritten, only when a selected row already has a `Verified_Staging` value to clear. |
+| `<csv folder>/.<stamp>.tmp` | lifecycle `--verify --apply`, and `--stage` or `--restore --apply` when they clear `Verified_Staging` | Temporary file, normally replaced at once. If a run stops at that moment it can stay. Delete it by hand. |
 
 <a id="after-a-stopped-run"></a>
 ### After a stopped run
@@ -371,5 +374,6 @@ These need no Netmiko and no network. Some tests call `git check-ignore`, so run
 - **Unknown whether `ap name <old> name <new>` or `ap name <name> static-ip ...` prompts for confirmation or reboots the AP.** The script sends each with no answer and treats a `%` line as an error. The syntax was checked on 2026-12-23 against the current Cisco 9800 command reference (https://www.cisco.com/c/en/us/td/docs/wireless/controller/9800/command-reference/b_wireless_cr.pdf). That document is not release-specific, so it does not confirm 17.12.5 behaviour. The recovery commands `ap name <a> name <b>` and `ap name <n> no static-ip` were found in the same reference (syntax only, never run on a controller). No reference entry was found for `no ap <mac>`; it is assumed to be the standard `no` form of the `ap <mac>` command.
 - Whether `device_type="cisco_ios"` works cleanly against a 9800.
 - `main()` in both scripts (argument handling, prompts, the privileged-prompt check, connection) is not covered by any test. Only the lifecycle `--help` is tested (`HelpWithoutNetmiko`). Discovery's is not.
+- **The location and controller commands and their readback are unconfirmed.** The syntax of `ap name <name> location "<location>"` and `ap name <name> controller <role> <name> <ip>`, and the labels read back from `show ap name <name> config general` (`Cisco AP Location`, and the `<Role> Cisco Controller Name` and `... IP Address` lines), are written from expectations. A separate check of them is in progress; no result is claimed here. They have run only against the simulated controller.
 - **CI does not run these tests.** Only `cisco_ios/cat9300/tests` is wired in.
 - What the AP does with a rename or a static IP in terms of rejoin timing, and whether a controller-side change survives without `write memory`, were not observed.

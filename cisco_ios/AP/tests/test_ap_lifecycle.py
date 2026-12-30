@@ -411,6 +411,25 @@ class StagingConfirmation(LifecycleBase):
         self.assertEqual(self.wlc.changes, [])
 
 
+class StageClearsStaleRecord(LifecycleBase):
+    def test_stage_apply_clears_old_confirmation_and_backs_up_csv(self):
+        write_csv(self.csv, new_serial="FCW0002BBBB")
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            row = next(csv.DictReader(f))
+        row["Verified_Staging"] = TEMP + "/FCW0002BBBB"
+        with self.csv.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerow(row)
+        changes = self.apply_step("stage", "STAGE 1")
+        self.assertEqual(len(changes), 1)
+        with self.csv.open(encoding="utf-8-sig", newline="") as f:
+            self.assertEqual(next(csv.DictReader(f))["Verified_Staging"], "")
+        backups = list((self.dir / "ap_logs").glob("*_before_stage.csv"))
+        self.assertEqual(len(backups), 1)
+        self.assertIn(TEMP + "/FCW0002BBBB", backups[0].read_text(encoding="utf-8-sig"))
+
+
 class StageChecks(LifecycleBase):
     """--stage checks the CSV addressing and mode against the old AP only."""
 

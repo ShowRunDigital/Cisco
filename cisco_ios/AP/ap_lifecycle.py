@@ -178,7 +178,8 @@ UNSET = {"", "none", "not configured", "n/a", "unset"}
 def preference_changes(row, info):
     """Return safe CLI suffixes for explicitly populated discovery fields only."""
     changes = []
-    location = row.get("Location", "").strip()
+    # ap_discovery.py prefixes values starting with = + - @ with an apostrophe for Excel.
+    location = re.sub(r"^'(?=[=+\-@])", "", row.get("Location", "").strip())
     if location.lower() not in UNSET | {"default location"} and location != info["Location"]:
         check(re.fullmatch(r"[A-Za-z0-9 .,()_:/&'#-]+", location),
               "Unsupported characters in Location; review manually")
