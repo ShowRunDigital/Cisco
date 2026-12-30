@@ -138,6 +138,20 @@ Run everything from the repo root, with the venv active. Use `CSV=ap_reports/<ti
 Every lifecycle step is the same shape: run it **without** `--apply` first and read it, then run with `--apply` and type the phrase. The phrase is the mode in capitals, a space, and the number of APs that will change, for example `STAGE 1`. Anything else cancels and exits 1. APs that need no change are reported `PASS / no change` and are not counted. Add `--only AP-OLD-01` to every command to pilot one AP.
 
 <a id="running-one-batch"></a>
+### Read-only inventory across two controllers
+
+Use two distinct WLC management addresses. Authenticate separately using the same username. Use `--batch` or `--only` to restrict the mapped rows. Omit both for all mapped replacements.
+
+```text
+python ap_lifecycle.py --audit --host 192.0.2.9 --peer 192.0.2.10 --csv ap_discovery.csv
+```
+
+The script uses show commands and writes a timestamped local report under `ap_logs`. Keep the CSV and reports private. Check the number of replacements against inventory. No controller settings or inventory rows change. Snapshots are sequential, so recheck a moving AP that appears twice or nowhere.
+
+- **Listed_on** identifies which AP summary contained the wired MAC. Check State, Name, Active_policy, Source and Misconfigured for each controller. Investigate registrations on the unexpected WLC or any misconfigured tags first.
+- **Mapping** compares a static running-config block with the CSV production tags or the staging tags. Absent indicates no matching block in a parsed configuration. Unknown means no blocks were parsed. Check tag definitions separately.
+- **Primary** comes from a registered device with matching identity and serial. **Verified_Primary** is historical evidence recorded at verification. An offline replacement with no evidence needs a live check to establish its preference. A controller-side MAC mapping cannot establish that preference.
+
 ### Running one batch
 
 Fill the `Batch` column by hand (for example `pilot`, `1`, `2`), then add `--batch LABEL` to every command of a step, preview and apply alike. Repeat it to run several batches together. Without `--batch` every row with a `New_Ethernet_MAC` is processed, as before.
@@ -215,6 +229,20 @@ python3 cisco_ios/AP/ap_lifecycle.py --verify --csv $CSV --host <controller-ip> 
 
 The rename is the only command sent. Check the `New_Serial` in the CSV against the label on the unit.
 
+### Optional preferred controller during verification
+
+For replacements already registered under staging tags on the intended WLC, use its exact CLI hostname and the IPv4 address used to connect. Example values below are fictional.
+
+```text
+python ap_lifecycle.py --verify --host 192.0.2.9 --primary WLC-A 192.0.2.9 --batch example --image 17.9.4.27 --csv ap_discovery.csv
+```
+
+Preview first. Append `--apply` and confirm the selected rows. This sets a preference. It does not disable fallback or add a backup controller. It cannot move APs from a different WLC or set a preference on unplugged APs. If the primary is already assigned as a secondary or tertiary on the replacement or in the CSV, resolve the role conflict before proceeding. Confirm the backup controller has the intended tag definitions and policies independently.
+
+The script renames first if needed and reads back the primary name and address. A primary change may reset CAPWAP. If readback fails, wait for registration, inspect the current AP and repeat the same preview and apply. Never skip verification after a failed readback.
+
+On success, only selected rows receive `Replacement_Primary_WLC` and `Replacement_Primary_IP`. The original primary columns remain unchanged. The staging record includes the replacement preference and offline provisioning checks that evidence. Later verify runs reuse the preference and require the matching WLC. Cutover uses it in place of the original primary while retaining the usual backup role checks. Validate and cleanup enforce it. Rows without an override keep the original workflow.
+
 ### Step 5. Provision
 
 Physical: **unplug the staged 9166** so it leaves the controller. The old AP stays in service.
@@ -246,7 +274,7 @@ Preconditions:
 - Its mode equals the CSV `Mode`.
 - DHCP rows: it holds a DHCP address that is a usable host in the CSV's subnet (`IP` and `Mask`), is not the gateway, and comes with the CSV's `Mask` and `Gateway`. The address may differ from the CSV `IP`. A blank or invalid `IP`, `Mask` or `Gateway` in the CSV, or a missing value on the live AP, blocks the row and nothing is sent. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
 
-Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs from discovery, in tertiary, secondary, primary order. It skips blank or default locations. A single pair of surrounding double quotes is accepted in location data. Embedded quotes and unsupported characters block planning. Incomplete controller pairs block the preview. If the CSV leaves a controller role unset but the replacement reports a configured name or IP, cutover, validation and cleanup stop for review. Compare the intended preferences with the live AP before proceeding. The script never clears an unexpected controller automatically. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
+Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs (using the verified replacement primary when present), in tertiary, secondary, primary order. It skips blank or default locations. A single pair of surrounding double quotes is accepted in location data. Embedded quotes and unsupported characters block planning. Incomplete controller pairs block the preview. If the CSV leaves a controller role unset but the replacement reports a configured name or IP, cutover, validation and cleanup stop for review. Compare the intended preferences with the live AP before proceeding. The script never clears an unexpected controller automatically. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
 
 The script checks the AP identity and reads back each changed setting before proceeding. After an interruption, run the same `--cutover` preview without `--apply` and confirm only the remaining changes are listed. If the AP moves controllers or a readback fails, check where the AP joined and review its live configuration before retrying. The log records previous preferences for manual recovery. Both `--validate` and `--cleanup` require the populated settings to match. These changes have been tested with a simulated controller only.
 
