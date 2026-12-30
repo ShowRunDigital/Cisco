@@ -146,6 +146,13 @@ def read_csv(path, only, batch=None):
     return fields, rows, chosen
 
 
+def unquote_location(value):
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1].strip()
+    return value
+
+
 def general(text):
     d = {}
     for line in text.splitlines():
@@ -157,7 +164,7 @@ def general(text):
         return next((d[k] for k in keys if k in d), "")
 
     return dict(
-        Location=get("cisco ap location", "ap location").strip('"'),
+        Location=unquote_location(get("cisco ap location", "ap location")),
         **{role + "_WLC": get(role.lower() + " cisco controller name") for role in ROLES},
         **{role + "_IP": get(role.lower() + " cisco controller ip address") for role in ROLES},
         name=get("cisco ap name", "ap name"),
@@ -173,13 +180,14 @@ def general(text):
 
 ROLES = ("Tertiary", "Secondary", "Primary")
 UNSET = {"", "none", "not configured", "n/a", "unset"}
+UNSET_IP = UNSET | {"0.0.0.0", "::"}
 
 
 def preference_changes(row, info):
     """Return safe CLI suffixes for explicitly populated discovery fields only."""
     changes = []
     # ap_discovery.py prefixes values starting with = + - @ with an apostrophe for Excel.
-    location = re.sub(r"^'(?=[=+\-@])", "", row.get("Location", "").strip())
+    location = re.sub(r"^'(?=[=+\-@])", "", unquote_location(row.get("Location", "")))
     if location.lower() not in UNSET | {"default location"} and location != info["Location"]:
         check(re.fullmatch(r"[A-Za-z0-9 .,()_:/&'#-]+", location),
               "Unsupported characters in Location; review manually")
@@ -188,7 +196,11 @@ def preference_changes(row, info):
     for role in ROLES:
         name = row.get(role + "_WLC", "").strip()
         ip = row.get(role + "_IP", "").strip()
-        if name.lower() in UNSET and ip.lower() in UNSET | {"0.0.0.0", "::"}:
+        if name.lower() in UNSET and ip.lower() in UNSET_IP:
+            check(
+                info[role + "_WLC"].lower() in UNSET and info[role + "_IP"].lower() in UNSET_IP,
+                f"Unexpected {role} controller on replacement. Review live settings and CSV.",
+            )
             continue
         check(name.lower() not in UNSET and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name),
               f"Check {role} controller name/IP pair")
@@ -293,6 +305,12 @@ def dhcp_destination(r, info):
         info["mask"] == r["Mask"] and info["gateway"] == gw,
         "Check destination DHCP gateway and mask",
     )
+
+
+def check_ip_owner(live, replacement, ip):
+    for addr, (name, _, tail, _) in live.items():
+        if addr != replacement and ip in tail.split():
+            raise ValueError(f"Another joined AP uses destination address {ip}: {name} ({addr})")
 
 
 def addressing(r, info, original=False):
@@ -464,14 +482,12 @@ def plan(c, r, mode, image):
     )
     check(info["mode"] and info["mode"].lower() == r["Mode"].lower(), "AP mode mismatch")
     ipcmd = addressing(r, info)
+    if r["IP_Method"].lower().startswith("static"):
+        check_ip_owner(live, new, r["IP"])
     settings = preference_changes(r, info)
     if mode != "cutover":
         check(not settings, "Pending location/controller changes: " + ", ".join(settings))
     if mode == "cutover":
-        check(
-            not ipcmd or not any(k != new and r["IP"] in v[2].split() for k, v in live.items()),
-            "Another joined AP uses destination address",
-        )
         cmds, undo = [], []
         if name != n:
             cmds.append(f"ap name {name} name {n}")
@@ -534,6 +550,10 @@ def execute(c, action):
                     general(c.show(f"show ap name {expected} config general"))["serial"] == serial,
                     "Serial mismatch before IP change",
                 )
+                # Rename and preference changes may have taken time. Refresh immediately before handoff.
+                live = inventory(c.show("show ap summary"))
+                check(addr in live and live[addr][0] == expected, "Replacement changed before IP handoff")
+                check_ip_owner(live, addr, cmd.split()[5])
                 c.show(cmd)
                 log("  IP command sent. Wait for rejoin and run --validate.")
             else:
@@ -564,9 +584,49 @@ def run(a, ssh):
                 f"WARNING: {len(skipped)} row(s) in the requested batch have no New_Ethernet_MAC "
                 "and are not processed: " + ", ".join(skipped)
             )
+
+    def save_rows():
+        nonlocal baseline
+        tmp = path.with_name(f".{stamp}.tmp")
+        with tmp.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        check(path.read_bytes() == baseline, "CSV changed; review staging record before rerun")
+        os.replace(tmp, path)
+        baseline = path.read_bytes()
+
+    def invalidate(records):
+        stale = [r for r in records if r.get("Verified_Staging")]
+        if not stale:
+            return
+        backup = folder / f"{stamp}_before_{a.mode}.csv"
+        if not backup.exists():
+            shutil.copy2(path, backup)
+        for r in stale:
+            r["Verified_Staging"] = ""
+        save_rows()
+        log("Cleared previous staging confirmation for " + ", ".join(r["AP_Name"] for r in stale))
+
     c = Controller(ssh)
     c.snapshot()
-    plans, errors = [], 0
+    def invalidate_failed_verify(failed):
+        if a.mode != "verify" or not a.apply or not a.image:
+            return
+        # Preserve evidence for production rows accidentally included in a retry.
+        affected = []
+        for row in failed:
+            addr = mac(row["New_Ethernet_MAC"])
+            if addr in c.cfg:
+                try:
+                    if mapped(c.cfg[addr]) == prod(row):
+                        continue
+                except ValueError:
+                    pass  # An unreadable mapping cannot confirm a successful verification.
+            affected.append(row)
+        invalidate(affected)
+
+    plans, errors = [], []
     for i, r in enumerate(selected, 1):
         log(f"[{i}/{len(selected)}] {r['AP_Name']} -> {r['New_Ethernet_MAC']}")
         try:
@@ -586,9 +646,14 @@ def run(a, ssh):
                 log("  Manual recovery (check state first): " + " ; ".join(action[2]))
             plans.append((r, action))
         except ValueError as e:
-            errors += 1
+            errors.append(r)
             log("  BLOCKED: " + str(e))
-    check(not errors, f"{errors} row(s) blocked. No changes submitted.")
+        except (Exception, KeyboardInterrupt):
+            invalidate_failed_verify([*errors, r] + [row for row, action in plans if action[1]])
+            raise
+    if errors:
+        invalidate_failed_verify(errors + [row for row, action in plans if action[1]])
+        raise ValueError(f"{len(errors)} row(s) blocked. No controller changes submitted.")
     if not plans or not a.apply:
         log("Read-only run complete." if not a.apply else "Nothing to apply.")
         return
@@ -603,45 +668,55 @@ def run(a, ssh):
     phrase = a.mode.upper() + " " + str(len(plans))
     check(input(f"Type {phrase} to proceed: ").strip() == phrase, "Cancelled")
 
-    def save_rows():
-        nonlocal baseline
-        tmp = path.with_name(f".{stamp}.tmp")
-        with tmp.open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-        check(path.read_bytes() == baseline, "CSV changed; review staging record before rerun")
-        os.replace(tmp, path)
-        baseline = path.read_bytes()
-
-    if a.mode == "verify" or (
-        a.mode in ("stage", "restore") and any(r.get("Verified_Staging") for r, _ in plans)
-    ):
-        shutil.copy2(path, folder / f"{stamp}_before_{a.mode}.csv")
+    if a.mode == "verify":
+        shutil.copy2(path, folder / f"{stamp}_before_verify.csv")
         if "Verified_Staging" not in fields:
             fields.append("Verified_Staging")
-    for i, (r, action) in enumerate(plans, 1):
-        log(f"Applying {i}/{len(plans)} {r['AP_Name']}")
-        check(path.read_bytes() == baseline, "CSV changed during execution")
-        c.snapshot()
-        check(plan(c, r, a.mode, a.image) == action, "Live state changed. Preview again.")
-        # A failed retry must never leave an older confirmation usable.
-        if a.mode in ("stage", "restore", "verify") and r.get("Verified_Staging"):
-            r["Verified_Staging"] = ""
-            save_rows()
-        if action[0] != "csv":
-            execute(c, action)
-        if a.mode == "verify":
-            c.snapshot()
-            info = c.joined(action[3], STAGE, "CW9166")
+        invalidate([r for r, _ in plans])
+
+    # A confirmation prompt can stay open for minutes. Catch drift anywhere in the
+    # selection before the first write, then recheck each row just before its turn.
+    check(path.read_bytes() == baseline, "CSV changed during execution")
+    c.snapshot()
+    expected = {r["AP_Name"]: action for r, action in plans}
+    for r in selected:
+        try:
             check(
-                (info["name"], info["serial"]) == action[4:],
-                "Staging name or serial unconfirmed. Keep AP connected and rerun --verify.",
+                plan(c, r, a.mode, a.image) == expected.get(r["AP_Name"]),
+                "State changed after confirmation. Preview again.",
             )
-            r["New_Serial"] = action[-1]
-            r["Verified_Staging"] = staging_record(action[4], action[-1])
-            save_rows()
-        log("  Completed command sequence.")
+        except (Exception, KeyboardInterrupt):
+            log(f"Preflight stopped on {r['AP_Name']}. No controller changes submitted.")
+            raise
+
+    names = list(expected)
+    for i, (r, action) in enumerate(plans, 1):
+        try:
+            log(f"Applying {i}/{len(plans)} {r['AP_Name']}")
+            check(path.read_bytes() == baseline, "CSV changed during execution")
+            c.snapshot()
+            check(plan(c, r, a.mode, a.image) == action, "Live state changed. Preview again.")
+            if a.mode in ("stage", "restore"):
+                invalidate([r])
+            if action[0] != "csv":
+                execute(c, action)
+            if a.mode == "verify":
+                c.snapshot()
+                info = c.joined(action[3], STAGE, "CW9166")
+                check(
+                    (info["name"], info["serial"]) == action[4:],
+                    "Staging name or serial unconfirmed. Keep AP connected and rerun --verify.",
+                )
+                r["New_Serial"] = action[-1]
+                r["Verified_Staging"] = staging_record(action[4], action[-1])
+                save_rows()
+            log("  Completed command sequence.")
+        except (Exception, KeyboardInterrupt):
+            log("STOPPED. Check live state before retrying. No automatic rollback.")
+            log("  Completed sequences: " + (", ".join(names[: i - 1]) or "none"))
+            log("  Inspect current AP (possibly partial): " + names[i - 1])
+            log("  Not started: " + (", ".join(names[i:]) or "none"))
+            raise
     log("Review results. Controller configuration was not saved to startup-config.")
 
 
