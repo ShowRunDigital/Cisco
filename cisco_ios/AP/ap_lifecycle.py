@@ -4,10 +4,12 @@ Preview each step first. Add --apply to execute; --validate is always read-only.
 Use --only OLD-NAME for a pilot, repeat for several. Blank MACs are skipped.
 Use --batch LABEL to run only rows whose Batch cell equals LABEL (repeatable).
 
+  --audit       Read-only replacement report for --host and --peer.
   --stage       Before plugging in: map new wired MACs to empty AP-STAGING.
   --restore     Offline recovery: return one --batch to AP-STAGING before reconnecting.
   --verify      While joined: inspect active software and serial, assign STG-MAC.
                 Supply --image EXACT_AP_VERSION to apply. Close Excel first.
+                Optional --primary NAME IPV4 prefers this WLC through cutover.
   --provision   After unplugging staged units: restore destination tags offline.
   --cutover     At destination after old AP removed: rename, restore location and controller preferences, then transfer IP.
   --validate    After rejoin: compare identity, tags, mode and addressing.
@@ -27,10 +29,11 @@ import os
 import re
 import shutil
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-MODES = "stage restore verify provision cutover validate cleanup".split()
+MODES = "audit stage restore verify provision cutover validate cleanup".split()
 KEYS = ("site-tag", "policy-tag", "rf-tag")
 DEFAULT = ("default-site-tag", "default-policy-tag", "default-rf-tag")
 STAGE = (DEFAULT[0], "AP-STAGING", DEFAULT[2])
@@ -183,6 +186,32 @@ UNSET = {"", "none", "not configured", "n/a", "unset"}
 UNSET_IP = UNSET | {"0.0.0.0", "::"}
 
 
+PRIMARY_FIELDS = ("Replacement_Primary_WLC", "Replacement_Primary_IP")
+
+
+def controller_pair(name, ip, role):
+    check(name.lower() not in UNSET and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name),
+          f"Check {role} controller name/IP pair")
+    address = ipaddress.IPv4Address(ip)
+    check(not (address.is_unspecified or address.is_multicast or address.is_loopback
+               or address.is_reserved or address.is_link_local), f"Check {role}_IP")
+    return name, ip
+
+
+def replacement_primary(row):
+    name, ip = (row.get(k, "") for k in PRIMARY_FIELDS)
+    return controller_pair(name, ip, "Primary") if name or ip else None
+
+
+def check_backup_roles(primary, roles):
+    name, ip = primary
+    for role in ("Secondary", "Tertiary"):
+        check(
+            roles.get(role + "_WLC", "").lower() != name.lower() and roles.get(role + "_IP") != ip,
+            f"Preferred primary already listed as {role}. Review controller roles first.",
+        )
+
+
 def preference_changes(row, info):
     """Return safe CLI suffixes for explicitly populated discovery fields only."""
     changes = []
@@ -192,6 +221,10 @@ def preference_changes(row, info):
         check(re.fullmatch(r"[A-Za-z0-9 .,()_:/&'#-]+", location),
               "Unsupported characters in Location; review manually")
         changes.append(f'location "{location}"')
+    primary = replacement_primary(row)
+    if primary:
+        check_backup_roles(primary, info)
+        row = dict(row, Primary_WLC=primary[0], Primary_IP=primary[1])
     seen = set()
     for role in ROLES:
         name = row.get(role + "_WLC", "").strip()
@@ -202,11 +235,7 @@ def preference_changes(row, info):
                 f"Unexpected {role} controller on replacement. Review live settings and CSV.",
             )
             continue
-        check(name.lower() not in UNSET and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name),
-              f"Check {role} controller name/IP pair")
-        address = ipaddress.IPv4Address(ip)
-        check(not (address.is_unspecified or address.is_multicast or address.is_loopback
-                   or address.is_reserved or address.is_link_local), f"Check {role}_IP")
+        controller_pair(name, ip, role)
         check(ip not in seen and name.lower() not in seen, "Duplicate controller preference")
         seen.update((ip, name.lower()))
         current = (info[role + "_WLC"], info[role + "_IP"])
@@ -394,8 +423,8 @@ class Controller:
         return data
 
 
-def staging_record(name, serial):
-    return f"{name}/{serial}"
+def staging_record(name, serial, primary=None):
+    return "/".join((name, serial, *(primary or ())))
 
 
 def plan(c, r, mode, image):
@@ -448,7 +477,7 @@ def plan(c, r, mode, image):
             new not in live and current in (STAGE, target) and r["New_Serial"],
             "Verify, record serial and disconnect staged AP first",
         )
-        confirmed = r.get("Verified_Staging") == staging_record(temp, r["New_Serial"])
+        confirmed = r.get("Verified_Staging") == staging_record(temp, r["New_Serial"], replacement_primary(r))
         if current == target:
             if not confirmed:
                 log("  Already provisioned. Tags match, staging rename unverified.")
@@ -474,7 +503,16 @@ def plan(c, r, mode, image):
             not any(k != new and v[0].lower() == temp.lower() for k, v in live.items()), "Temp name in use"
         )
         cmds = [] if name == temp else [f"ap name {name} name {temp}"]
-        return ("exec", cmds, [f"ap name {temp} name {name}"] if cmds else [], new, temp, serial)
+        undo = [f"ap name {temp} name {name}"] if cmds else []
+        primary = replacement_primary(r)
+        if primary:
+            check_backup_roles(primary, info)
+            previous = (info["Primary_WLC"], info["Primary_IP"])
+            log(f"  Primary {previous!r} -> {primary!r}. Backup roles unchanged during verify.")
+            if previous != primary:
+                cmds.append(f"ap name {temp} controller primary {primary[0]} {primary[1]}")
+                log("  Primary change may trigger rejoin. Check live preferences before recovery.")
+        return ("exec", cmds, undo, new, temp, serial)
     check(serial == r["New_Serial"] and name in (temp, n), "Check staged serial and name")
     check(
         old not in live and not any(k != new and v[0].lower() == n.lower() for k, v in live.items()),
@@ -566,6 +604,7 @@ def execute(c, action):
 
 def run(a, ssh):
     global logfile
+    check(a.mode != "audit", "Use the read-only two-controller audit path")
     path = a.csv.resolve()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     folder = path.parent / "ap_logs"
@@ -576,6 +615,19 @@ def run(a, ssh):
     batch = getattr(a, "batch", None) or []
     check_scope(a.mode, batch)
     fields, rows, selected = read_csv(path, a.only, batch)
+    requested = getattr(a, "primary", None)
+    check(not requested or a.mode == "verify", "--primary is for --verify only")
+    if a.mode == "verify":
+        prompt = None
+        # Keep requested preferences out of the CSV until live readback succeeds.
+        for row in selected:
+            primary = controller_pair(*requested, "Primary") if requested else replacement_primary(row)
+            if primary:
+                prompt = prompt or ssh.find_prompt().strip()
+                check(a.host == primary[1] and prompt == primary[0] + "#",
+                      "Verify on the preferred WLC using its exact hostname and IPv4 address")
+                check_backup_roles(primary, row)
+                log(f"  {row['AP_Name']} primary for verify and cutover: {primary[0]} {primary[1]}")
     if batch:
         log("Batch filter: " + ", ".join(batch_labels(batch)))
         skipped = unmapped_in_batch(rows, batch)
@@ -584,6 +636,11 @@ def run(a, ssh):
                 f"WARNING: {len(skipped)} row(s) in the requested batch have no New_Ethernet_MAC "
                 "and are not processed: " + ", ".join(skipped)
             )
+
+    def planned(row):
+        if requested:
+            row = dict(row, **dict(zip(PRIMARY_FIELDS, requested)))
+        return plan(c, row, a.mode, a.image)
 
     def save_rows():
         nonlocal baseline
@@ -630,7 +687,7 @@ def run(a, ssh):
     for i, r in enumerate(selected, 1):
         log(f"[{i}/{len(selected)}] {r['AP_Name']} -> {r['New_Ethernet_MAC']}")
         try:
-            action = plan(c, r, a.mode, a.image)
+            action = planned(r)
             if action is None:
                 log("  PASS / no change")
                 continue
@@ -682,7 +739,7 @@ def run(a, ssh):
     for r in selected:
         try:
             check(
-                plan(c, r, a.mode, a.image) == expected.get(r["AP_Name"]),
+                planned(r) == expected.get(r["AP_Name"]),
                 "State changed after confirmation. Preview again.",
             )
         except (Exception, KeyboardInterrupt):
@@ -695,7 +752,7 @@ def run(a, ssh):
             log(f"Applying {i}/{len(plans)} {r['AP_Name']}")
             check(path.read_bytes() == baseline, "CSV changed during execution")
             c.snapshot()
-            check(plan(c, r, a.mode, a.image) == action, "Live state changed. Preview again.")
+            check(planned(r) == action, "Live state changed. Preview again.")
             if a.mode in ("stage", "restore"):
                 invalidate([r])
             if action[0] != "csv":
@@ -707,8 +764,16 @@ def run(a, ssh):
                     (info["name"], info["serial"]) == action[4:],
                     "Staging name or serial unconfirmed. Keep AP connected and rerun --verify.",
                 )
+                primary = tuple(requested) if requested else replacement_primary(r)
+                if primary:
+                    check((info["Primary_WLC"], info["Primary_IP"]) == primary,
+                          "Primary unconfirmed. Wait for rejoin and repeat verification.")
+                    for field, value in zip(PRIMARY_FIELDS, primary):
+                        if field not in fields:
+                            fields.append(field)
+                        r[field] = value
                 r["New_Serial"] = action[-1]
-                r["Verified_Staging"] = staging_record(action[4], action[-1])
+                r["Verified_Staging"] = staging_record(action[4], action[-1], primary)
                 save_rows()
             log("  Completed command sequence.")
         except (Exception, KeyboardInterrupt):
@@ -720,6 +785,84 @@ def run(a, ssh):
     log("Review results. Controller configuration was not saved to startup-config.")
 
 
+def audit_snapshot(ssh, selected):
+    """Index current registration and running-config separately. No historical join data."""
+    c = Controller(ssh)
+    live = inventory(c.show("show ap summary"))
+    cfg = blocks(c.show("show running-config | section ^ap ....[.]....[.]....$"))
+    tags = {}
+    for line in c.show("show ap tag summary").splitlines():
+        parts = line.split()
+        if len(parts) >= 7 and re.fullmatch(MAC, parts[1]):
+            tags[mac(parts[1])] = parts
+    result = {}
+    for row in selected:
+        addr = mac(row["New_Ethernet_MAC"])
+        mapping = "Absent" if cfg else "Unknown"
+        if addr in cfg:
+            try:
+                actual = mapped(cfg[addr])
+                mapping = "Production" if actual == prod(row) else "Staging" if actual == STAGE else "Other"
+            except ValueError:
+                mapping = "Review"
+        entry = {"Mapping": mapping, "State": "Not listed", "Primary": "Unknown"}
+        result[addr] = entry
+        if addr not in live:
+            continue
+        name, model, tail, _ = live[addr]
+        entry.update(Name=name, State="Check registration")
+        if not re.search(r"\bRegistered\b", tail, re.I) or "not registered" in tail.lower():
+            continue
+        entry["State"] = "Registered"
+        tag = tags.get(addr)
+        if tag and tag[0] == name:
+            entry.update(Active_policy=tag[3], Misconfigured=tag[5], Source=tag[6])
+        try:
+            data = general(c.show(f"show ap name {token(name)} config general"))
+            check(model.startswith("CW9166") and data["name"] == name and row["New_Serial"]
+                  and data["serial"] == row["New_Serial"], "Identity unverified")
+        except ValueError:
+            entry["Primary"] = "Check identity or detail output"
+            continue
+        if data["Primary_WLC"] and data["Primary_IP"]:
+            entry["Primary"] = data["Primary_WLC"] + " " + data["Primary_IP"]
+    return result
+
+
+def write_audit(path, selected, snapshots):
+    folder = path.resolve().parent / "ap_logs"
+    folder.mkdir(exist_ok=True)
+    report = folder / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + "_audit.csv")
+    fields = ["AP_Name", "Batch", "New_Ethernet_MAC", "Listed_on", "Verified_Primary"]
+    for host in snapshots:
+        fields.extend(f"{host}_{key}" for key in (
+            "Mapping", "State", "Name", "Primary", "Active_policy", "Misconfigured", "Source"
+        ))
+    with report.open("x", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for r in selected:
+            addr = mac(r["New_Ethernet_MAC"])
+            primary = replacement_primary(r)
+            temp = "STG-" + addr.replace(".", "").upper()
+            verified = primary and r.get("Verified_Staging") == staging_record(temp, r["New_Serial"], primary)
+            row = dict(AP_Name=r["AP_Name"], Batch=r.get("Batch", ""), New_Ethernet_MAC=addr,
+                       Verified_Primary=" ".join(primary) if verified else "Unknown")
+            listed = []
+            for host, index in snapshots.items():
+                entry = index[addr]
+                if entry["State"] != "Not listed":
+                    listed.append(host)
+                row.update({f"{host}_{k}": v for k, v in entry.items()})
+            row["Listed_on"] = ", ".join(listed) or "Neither"
+            writer.writerow({k: "'" + v if v.startswith(("=", "+", "-", "@")) else v for k, v in row.items()})
+    for host, index in snapshots.items():
+        print(host, "registrations", dict(Counter(x["State"] for x in index.values())),
+              "mappings", dict(Counter(x["Mapping"] for x in index.values())))
+    print(f"Read-only audit of {len(selected)} replacements: {report}")
+    return report
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     group = p.add_mutually_exclusive_group(required=True)
@@ -728,6 +871,7 @@ def main():
     p.add_argument("--csv", type=Path, default=Path("ap_discovery.csv"))
     p.add_argument("--host")
     p.add_argument("--username")
+    p.add_argument("--peer", help="Second controller for --audit only")
     p.add_argument("--only", action="append", default=[], help="Original AP name, repeatable")
     p.add_argument(
         "--batch",
@@ -736,24 +880,40 @@ def main():
         help="Batch label, exact match, repeatable",
     )
     p.add_argument("--image", help="Exact expected AP Software Version, mandatory for --verify --apply")
+    p.add_argument("--primary", nargs=2, metavar=("NAME", "IPV4"),
+                   help="During verify, prefer the connected WLC and retain it through cutover")
     p.add_argument("--apply", action="store_true", help="Execute after interactive confirmation")
     a = p.parse_args()
     check_scope(a.mode, a.batch)
+    check(bool(a.peer) == (a.mode == "audit"), "Use --peer with --audit only, both required")
+    check(a.mode != "audit" or not (a.apply or a.image), "--audit cannot be combined with --apply or --image")
+    check(not a.primary or a.mode == "verify", "--primary is for --verify only")
     from netmiko import ConnectHandler
 
     check(not (a.apply and a.mode == "validate"), "--validate is read-only")
-    read_csv(a.csv, a.only, a.batch)
+    _, _, selected = read_csv(a.csv, a.only, a.batch)
     a.host = a.host or input("WLC IP or hostname: ").strip()
     user = a.username or input("SSH username: ").strip()
-    with ConnectHandler(
-        device_type="cisco_ios",
-        host=a.host,
-        username=user,
-        password=getpass.getpass("SSH password: "),
-        fast_cli=False,
-    ) as ssh:
-        check(ssh.find_prompt().endswith("#"), "Use an account with privileged EXEC access")
-        run(a, ssh)
+    hosts = [a.host]
+    if a.mode == "audit":
+        check(a.peer.strip() and a.peer.strip().lower() != a.host.lower(), "Use two distinct WLCs")
+        hosts.append(a.peer.strip())
+    snapshots = {}
+    for host in hosts:
+        with ConnectHandler(
+            device_type="cisco_ios",
+            host=host,
+            username=user,
+            password=getpass.getpass(f"SSH password for {host}: "),
+            fast_cli=False,
+        ) as ssh:
+            check(ssh.find_prompt().endswith("#"), "Use an account with privileged EXEC access")
+            if a.mode == "audit":
+                snapshots[host] = audit_snapshot(ssh, selected)
+            else:
+                run(a, ssh)
+    if snapshots:
+        write_audit(a.csv, selected, snapshots)
 
 
 if __name__ == "__main__":

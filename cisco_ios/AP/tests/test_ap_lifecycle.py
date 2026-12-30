@@ -1060,6 +1060,18 @@ class BatchMain(BatchHelpers):
                 self.output = out.getvalue()
                 self.calls = calls
 
+    def test_audit_cli_read_only_and_scoped(self):
+        self.build()
+        args = ["--audit", "--csv", str(self.csv), "--host", "a.example", "--peer", "b.example",
+                "--username", "user", "--batch", "2"]
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            self.call_main(*args, "--apply")
+        self.assertFalse(self.calls)
+        self.call_main(*args)
+        self.assertEqual([call["host"] for call in self.calls], ["a.example", "b.example"])
+        self.assertIn("audit of 1 replacements", self.output)
+        self.assertFalse(self.wlc.changes)
+
     def test_batch_flag_is_wired_and_repeatable(self):
         self.build()
         self.call_main(

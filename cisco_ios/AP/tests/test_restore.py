@@ -233,6 +233,101 @@ class TestRestore(t.LifecycleBase):
             self.assertIn("Unsupported characters", self.output)
             self.assertFalse(self.w.changes)
 
+    def stage_for_primary(self):
+        self.w.aps[t.OLD_MAC] = t.old_ap()
+        self.w.cfg[t.NEW_MAC] = dict(zip(m.KEYS, t.STAGING))
+        self.w.aps[t.NEW_MAC]["name"] = "AP-LAB"
+
+    def prefer(self, apply=True, primary=("wlc", "192.0.2.9"), host="192.0.2.9"):
+        args = t.Namespace(mode="verify", csv=self.csv, only=[], batch=[], host=host, primary=primary,
+                           image=t.IMAGE, apply=apply)
+        with mock.patch("builtins.input", return_value="VERIFY 1"), t.contextlib.redirect_stdout(t.io.StringIO()):
+            m.run(args, self.w)
+
+    def test_preference_through_cutover(self):
+        self.stage_for_primary()
+        before = self.csv.read_bytes()
+        self.prefer(apply=False)
+        self.assertEqual(self.csv.read_bytes(), before)
+        self.assertFalse(self.w.changes)
+        self.prefer()
+        self.assertEqual(self.w.changes, [
+            f"ap name AP-LAB name {t.TEMP}", f"ap name {t.TEMP} controller primary wlc 192.0.2.9"
+        ])
+        with self.csv.open(encoding="utf-8-sig") as f:
+            record = next(csv.DictReader(f))
+        self.assertEqual(record["Primary_WLC"], "A")
+        self.assertEqual(record["Replacement_Primary_WLC"], "wlc")
+        self.assertEqual(record["Replacement_Primary_IP"], "192.0.2.9")
+        self.assertEqual(record["Secondary_WLC"], "B")
+        self.w.changes.clear()
+        self.prefer(primary=None)
+        self.assertFalse(self.w.changes)
+        self.w.unplug(t.NEW_MAC)
+        self.apply_step("provision", "PROVISION 1")
+        self.w.unplug(t.OLD_MAC)
+        self.w.join_new("192.0.2.50")
+        self.w.aps[t.NEW_MAC]["name"] = t.TEMP
+        self.apply_step("cutover", "CUTOVER 1")
+        self.assertEqual(self.state["Primary Cisco Controller Name"], "wlc")
+        self.assertEqual(self.state["Secondary Cisco Controller Name"], "B")
+        self.assertEqual(self.state["Tertiary Cisco Controller Name"], "C")
+        self.run_mode("validate")
+        self.state["Primary Cisco Controller Name"] = "A"
+        for mode in ("validate", "cleanup"):
+            with self.assertRaises(ValueError):
+                self.run_mode(mode)
+
+    def test_preference_wrong_controller_or_duplicate_role(self):
+        self.stage_for_primary()
+        for pair in [("other", "192.0.2.9"), ("wlc", "192.0.2.8"), ("wlc", "bad")]:
+            with self.assertRaises(ValueError):
+                self.prefer(primary=pair)
+        with self.assertRaisesRegex(ValueError, "Secondary"):
+            self.prefer(primary=("wlc", "192.0.2.3"), host="192.0.2.3")
+        self.state["Tertiary Cisco Controller Name"] = "WLC"
+        with self.assertRaisesRegex(ValueError, "blocked"):
+            self.prefer()
+        self.assertFalse(self.w.changes)
+
+    def test_failed_preference_readback_does_not_certify(self):
+        self.stage_for_primary()
+        self.fail = True
+        before = self.csv.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Controller readback failed"):
+            self.prefer()
+        self.assertEqual(self.csv.read_bytes(), before)
+        self.fail = False
+        self.prefer()
+        self.w.unplug(t.NEW_MAC)
+        data = self.csv.read_text(encoding="utf-8-sig")
+        self.csv.write_text(data.replace(",wlc,192.0.2.9", ",other,192.0.2.9"), encoding="utf-8-sig")
+        with self.assertRaises(ValueError):
+            self.run_mode("provision")
+        self.assertIn("staging confirmation", self.output)
+
+    def test_read_only_audit_distinguishes_live_and_offline(self):
+        self.state["Primary Cisco Controller Name"] = "wlc"
+        self.state["Primary Cisco Controller IP Address"] = "192.0.2.9"
+        offline = t.FakeController()
+        offline.cfg[t.NEW_MAC] = dict(zip(m.KEYS, t.STAGING))
+        before = self.csv.read_bytes()
+        selected = [self.r]
+        snapshots = {"a": m.audit_snapshot(offline, selected), "b": m.audit_snapshot(self.w, selected)}
+        with t.contextlib.redirect_stdout(t.io.StringIO()):
+            report = m.write_audit(self.csv, selected, snapshots)
+        with report.open(encoding="utf-8-sig") as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual(row["Listed_on"], "b")
+        self.assertEqual(row["a_Mapping"], "Staging")
+        self.assertEqual(row["b_Mapping"], "Production")
+        self.assertEqual(row["b_State"], "Registered")
+        self.assertEqual(row["a_Primary"], "Unknown")
+        self.assertEqual(row["b_Primary"], "wlc 192.0.2.9")
+        self.assertEqual(row["Verified_Primary"], "Unknown")
+        self.assertEqual(self.csv.read_bytes(), before)
+        self.assertFalse(offline.changes or self.w.changes)
+
     def test_invalid(self):
         for k, v in [
             ("Primary_IP", ""),
