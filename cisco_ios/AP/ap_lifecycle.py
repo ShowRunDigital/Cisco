@@ -396,6 +396,17 @@ class Controller:
             "Cannot confirm zero WLAN mappings on AP-STAGING",
         )
 
+    def production_tags(self, tags):
+        site, policy, _ = tags
+        out = self.show(f"show wireless tag policy detailed {policy}")
+        found = re.search(r"(?im)^\s*Policy Tag Name\s*:\s*(\S+)\s*$", out)
+        maps = re.search(r"(?im)^\s*Number of WLAN[- ]POLICY maps\s*:\s*(\d+)\s*$", out)
+        check(found and found.group(1) == policy, f"Policy tag {policy} not found on controller")
+        check(maps and int(maps.group(1)) >= 1, f"Policy tag {policy} has no WLAN-POLICY maps")
+        out = self.show(f"show wireless tag site detailed {site}")
+        found = re.search(r"(?im)^\s*Site Tag Name\s*:\s*(\S+)\s*$", out)
+        check(found and found.group(1) == site, f"Site tag {site} not found on controller")
+
     def joined(self, addr, tags, model):
         check(addr in self.live, f"{addr} is offline")
         name, actual, tail, _ = self.live[addr]
@@ -522,6 +533,8 @@ def plan(c, r, mode, image):
     ipcmd = addressing(r, info)
     if r["IP_Method"].lower().startswith("static"):
         check_ip_owner(live, new, r["IP"])
+    if mode == "cutover":
+        c.production_tags(target)
     settings = preference_changes(r, info)
     if mode != "cutover":
         check(not settings, "Pending location/controller changes: " + ", ".join(settings))

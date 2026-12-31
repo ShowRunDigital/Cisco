@@ -56,6 +56,8 @@ class FakeController:
         self.live_tags = {}
         self.reads = []
         self.changes = []
+        self.policy_out = {PROD[1]: f"Policy Tag Name : {PROD[1]}\nNumber of WLAN-POLICY maps: 2\n"}
+        self.site_out = {PROD[0]: f"Site Tag Name : {PROD[0]}\nLocal Site : Yes\n"}
 
     def join_new(self, ip):
         self.aps[NEW_MAC] = {
@@ -134,6 +136,10 @@ class FakeController:
             return "\n".join(out) + "\n"
         if cmd == "show wireless tag policy detailed AP-STAGING":
             return "Policy Tag Name : AP-STAGING\nNumber of WLAN-POLICY maps: 0\n"
+        if cmd.startswith("show wireless tag policy detailed "):
+            return self.policy_out.get(cmd.split()[-1], "Policy tag not found\n")
+        if cmd.startswith("show wireless tag site detailed "):
+            return self.site_out.get(cmd.split()[-1], "Site tag not found\n")
         if cmd == "show ap tag summary":
             return "".join(
                 f"{ap['name']} {addr} {' '.join(self.block_tags(addr))} No Static\n"
@@ -1099,6 +1105,71 @@ class BatchMain(BatchHelpers):
         with self.assertRaisesRegex(ValueError, "Batch column"):
             self.call_main("--stage", "--csv", str(self.csv), "--batch", "1")
         self.assertEqual(self.calls, [])
+
+
+class CutoverTagCheck(LifecycleBase):
+    """Cutover stops unless the target policy and site tags exist."""
+
+    at_destination = DhcpRows.at_destination
+    TAG_CMDS = (
+        f"show wireless tag policy detailed {PROD[1]}",
+        f"show wireless tag site detailed {PROD[0]}",
+    )
+
+    def blocked(self, apply):
+        self.at_destination("cutover")
+        with self.assertRaises(ValueError):
+            if apply:
+                self.run_mode("cutover", apply=True, answer="CUTOVER 1")
+            else:
+                self.run_mode("cutover")
+        self.assertEqual(self.wlc.changes, [])
+        self.assertEqual(self.prompted, 0)
+
+    def test_missing_policy_tag_stops(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                self.setUp()
+                self.wlc.policy_out = {}
+                self.blocked(apply)
+                self.assertIn(f"Policy tag {PROD[1]} not found", self.output)
+
+    def test_zero_wlan_maps_stops(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                self.setUp()
+                self.wlc.policy_out[PROD[1]] = f"Policy Tag Name : {PROD[1]}\nNumber of WLAN-POLICY maps: 0\n"
+                self.blocked(apply)
+                self.assertIn(f"Policy tag {PROD[1]} has no WLAN-POLICY maps", self.output)
+
+    def test_missing_site_tag_stops(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                self.setUp()
+                self.wlc.site_out = {}
+                self.blocked(apply)
+                self.assertIn(f"Site tag {PROD[0]} not found", self.output)
+
+    def test_local_mode_site_tag_passes(self):
+        self.at_destination("cutover")
+        self.run_mode("cutover", apply=True, answer="CUTOVER 1")
+        self.assertEqual(self.wlc.changes, [f"ap name {TEMP} name AP-OLD"])
+        for cmd in self.TAG_CMDS:
+            self.assertIn(cmd, self.wlc.reads)
+
+    def test_other_modes_do_not_query_production_tags(self):
+        for mode in ("stage", "verify", "provision", "validate", "cleanup"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                try:
+                    if mode in ("validate", "cleanup"):
+                        self.at_destination(mode)
+                    self.run_mode(mode)
+                except ValueError:
+                    pass
+                self.assertTrue(self.wlc.reads)
+                for cmd in self.TAG_CMDS:
+                    self.assertNotIn(cmd, self.wlc.reads)
 
 
 class NothingSent(LifecycleBase):

@@ -274,6 +274,13 @@ Preconditions:
 - Its mode equals the CSV `Mode`.
 - DHCP rows: it holds a DHCP address that is a usable host in the CSV's subnet (`IP` and `Mask`), is not the gateway, and comes with the CSV's `Mask` and `Gateway`. The address may differ from the CSV `IP`. A blank or invalid `IP`, `Mask` or `Gateway` in the CSV, or a missing value on the live AP, blocks the row and nothing is sent. Static rows: either it holds a DHCP address in the CSV's subnet with the CSV's gateway and mask (the script sends the static-IP command), or it is already static with IP, mask and gateway equal to the CSV (no IP command is sent). No other AP may use the target IP.
 
+Before any change, cutover (preview and apply) checks the row's target tags on the controller and stops, naming the tag, if either check fails:
+
+- `show wireless tag policy detailed <policy>` must show `Policy Tag Name : <policy>` and a `Number of WLAN-POLICY maps` count of at least 1.
+- `show wireless tag site detailed <site>` must show `Site Tag Name : <site>`.
+
+No RF tag or FlexConnect profile check is made (the live Misconfigured=No check covers the RF tag). Other modes do not send these commands for production tags.
+
 Cutover restores the original hostname first. It then copies the descriptive `Location` and the configured controller name and IPv4 address pairs (using the verified replacement primary when present), in tertiary, secondary, primary order. It skips blank or default locations. A single pair of surrounding double quotes is accepted in location data. Embedded quotes and unsupported characters block planning. Incomplete controller pairs block the preview. If the CSV leaves a controller role unset but the replacement reports a configured name or IP, cutover, validation and cleanup stop for review. Compare the intended preferences with the live AP before proceeding. The script never clears an unexpected controller automatically. Review these fields before the maintenance window, particularly if the preferred controller differs from the current one.
 
 The script checks the AP identity and reads back each changed setting before proceeding. After an interruption, run the same `--cutover` preview without `--apply` and confirm only the remaining changes are listed. If the AP moves controllers or a readback fails, check where the AP joined and review its live configuration before retrying. The log records previous preferences for manual recovery. Both `--validate` and `--cleanup` require the populated settings to match. These changes have been tested with a simulated controller only.
@@ -407,5 +414,6 @@ These need no Netmiko and no network. Some tests call `git check-ignore`, so run
 - Whether `device_type="cisco_ios"` works cleanly against a 9800.
 - `main()` in both scripts (argument handling, prompts, the privileged-prompt check, connection) is not covered by any test. Only the lifecycle `--help` is tested (`HelpWithoutNetmiko`). Discovery's is not.
 - **The location and controller commands and their readback are unconfirmed.** The syntax of `ap name <name> location "<location>"` and `ap name <name> controller <role> <name> <ip>`, and the labels read back from `show ap name <name> config general` (`Cisco AP Location`, and the `<Role> Cisco Controller Name` and `... IP Address` lines), are written from expectations. A separate check of them is in progress; no result is claimed here. They have run only against the simulated controller.
+- **The cutover tag checks are unconfirmed on a controller.** The policy tag labels (`Policy Tag Name`, `Number of WLAN-POLICY maps`) and the output of `show wireless tag policy|site detailed <name>` for a tag that does not exist were not confirmed. The site label `Site Tag Name` comes from Cisco documentation only. Tests use made-up output.
 - **CI does not run these tests.** Only `cisco_ios/cat9300/tests` is wired in.
 - What the AP does with a rename or a static IP in terms of rejoin timing, and whether a controller-side change survives without `write memory`, were not observed.
